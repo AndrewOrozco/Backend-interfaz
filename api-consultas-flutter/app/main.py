@@ -34,7 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from app.database import database, database_registry
-from app.routers import ventas, surtidores, canastilla, configuracion, rumbo, turnos, fidelizacion, gopass, placa, autorizacion, anulaciones, venta_manual
+from app.routers import ventas, surtidores, canastilla, configuracion, rumbo, turnos, fidelizacion, gopass, placa, autorizacion, anulaciones, venta_manual, internal_pumps
 from app.ws_notifications import router as ws_router
 from backend_fe_7011.routers import fe_7011_router
 from backend_fe_7011.fe_retry import worker_loop as fe_retry_worker_loop
@@ -91,6 +91,7 @@ app.include_router(placa.router, prefix="/placa", tags=["Placa"])
 app.include_router(autorizacion.router, prefix="/auth", tags=["Autorización"])
 app.include_router(anulaciones.router, prefix="/anulaciones", tags=["Anulaciones"])
 app.include_router(venta_manual.router, prefix="/venta_manual", tags=["Venta Manual"])
+app.include_router(internal_pumps.router, prefix="/internal/pumps", tags=["Internal Pumps (Go)"])
 app.include_router(fe_7011_router)
 app.include_router(ws_router)
 

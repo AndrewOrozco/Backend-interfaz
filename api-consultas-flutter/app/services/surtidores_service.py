@@ -16,15 +16,20 @@ class SurtidoresService:
         """
         query = """
             SELECT 
-                id AS configuracion_id,
-                surtidor, 
-                cara, 
-                manguera, 
-                motivo_bloqueo, 
-                bloqueo,
-                salto_lectura
-            FROM surtidores_detalles
-            ORDER BY surtidor ASC, cara ASC, manguera ASC
+                sd.id AS configuracion_id,
+                sd.surtidor, 
+                sd.cara, 
+                sd.manguera, 
+                sd.grado,
+                sd.motivo_bloqueo, 
+                sd.bloqueo,
+                sd.salto_lectura,
+                sd.productos_id AS producto_id,
+                COALESCE(p.descripcion, '') AS producto,
+                COALESCE(p.precio, 0) AS precio
+            FROM surtidores_detalles sd
+            LEFT JOIN productos p ON p.id = sd.productos_id
+            ORDER BY sd.surtidor ASC, sd.cara ASC, sd.manguera ASC
         """
         rows = await database.fetch_all(query)
         
@@ -45,9 +50,13 @@ class SurtidoresService:
                 "surtidor": int(row["surtidor"]) if row["surtidor"] is not None else 0,
                 "cara": int(row["cara"]) if row["cara"] is not None else 0,
                 "manguera": int(row["manguera"]) if row["manguera"] is not None else 0,
+                "grado": int(row["grado"]) if row["grado"] is not None else 0,
                 "bloqueo": is_bloqueado,
                 "motivo_bloqueo": row["motivo_bloqueo"] or "",
-                "salto_lectura": tiene_salto
+                "salto_lectura": tiene_salto,
+                "producto_id": int(row["producto_id"]) if row["producto_id"] is not None else 0,
+                "producto": row["producto"] or "",
+                "precio": float(row["precio"]) if row["precio"] is not None else 0.0,
             })
             
         return resultados
