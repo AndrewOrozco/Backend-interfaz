@@ -166,7 +166,8 @@ class SurtidoresService:
     @staticmethod
     async def crear_tipo_venta(
         surtidor: int, cara: int, manguera: int,
-        tipo_venta: int, promotor_id: Optional[int], monto: int, volumen: int
+        tipo_venta: int, promotor_id: Optional[int], monto: int, volumen: int,
+        placa: Optional[str] = None, observacion: Optional[str] = None
     ) -> bool:
         """
         Inserta una autorización especial en la tabla transacciones.
@@ -186,8 +187,11 @@ class SurtidoresService:
                 "numeroCara": cara,
                 "identificadorPromotor": promotor_id or 0,
                 "monto": monto,
-                "volumen": volumen
+                "volumen": volumen,
+                "placa": (placa or "").strip().upper(),
             }
+            if observacion:
+                atributos["observacion"] = observacion.strip()
             
             query = """
                 INSERT INTO transacciones (

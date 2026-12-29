@@ -24,6 +24,20 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _parse_json(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
 class AuthorizeCheckRequest(BaseModel):
     numeroCara: int
     numeroManguera: int = 1
@@ -155,6 +169,38 @@ async def authorize_check(req: AuthorizeCheckRequest):
     shift = await _get_active_shift()
     if not shift:
         return {"autorizar": False, "motivo": "SIN_TURNO_ACTIVO"}
+
+    # 0. Si hay una autorización especial activa en `transacciones` para esta cara
+    # (1=Predeterminado, 2=Calibración, 3=Consumo Propio), aplicar su límite máximo (MONTO o VOLUMEN)
+    tx_row = await database.fetch_one(
+        """
+        SELECT id, monto_maximo, cantidad_maxima, promotor_id, trama
+        FROM transacciones
+        WHERE cara = :cara AND estado = 'A'
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        {"cara": req.numeroCara},
+    )
+    if tx_row:
+        monto_max = float(tx_row["monto_maximo"] or 0)
+        vol_max = float(tx_row["cantidad_maxima"] or 0)
+        tx_trama = _parse_json(tx_row["trama"])
+        tipo_venta_tx = int(tx_trama.get("tipoVenta") or 1)
+        if monto_max > 0:
+            preset_tipo, preset_valor = "MONTO", monto_max
+        elif vol_max > 0:
+            preset_tipo, preset_valor = "VOLUMEN", vol_max
+        else:
+            preset_tipo, preset_valor = "FULL", 0
+        motivo_tx = "CONSUMO_PROPIO" if tipo_venta_tx == 3 else "PREDETERMINADO"
+        return {
+            "autorizar": True,
+            "tipo": preset_tipo,
+            "valor": preset_valor,
+            "promotor_id": int(tx_row["promotor_id"] or shift.get("personas_id") or 0),
+            "motivo": f"AUTORIZADO_{motivo_tx}",
+        }
 
     param_row = await database.fetch_one(
         "SELECT valor FROM parametros WHERE codigo = 'tipo_autorizacion' LIMIT 1"
@@ -339,6 +385,38 @@ async def sale_finished(req: SaleFinishedRequest):
             max_cons = await database.fetch_one("SELECT COALESCE(MAX(consecutivo), 0) + 1 AS c FROM ct_movimientos")
             consecutivo_num = int(max_cons["c"]) if max_cons else 1
 
+        # 2b. Verificar si existía una autorización especial activa (Predeterminado=1 / Consumo Propio=3)
+        tx_row = await database.fetch_one(
+            """
+            SELECT id, monto_maximo, cantidad_maxima, promotor_id, trama
+            FROM transacciones
+            WHERE cara = :cara AND estado = 'A'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            {"cara": req.cara},
+        )
+        es_consumo_propio = False
+        tipo_venta_final = -1
+        tx_placa = ""
+        tx_obs = ""
+        if tx_row:
+            tx_trama = _parse_json(tx_row["trama"])
+            tipo_venta_final = int(tx_trama.get("tipoVenta") or -1)
+            tx_placa = str(tx_trama.get("placa") or "")
+            tx_obs = str(tx_trama.get("observacion") or "")
+            if tipo_venta_final == 3:
+                es_consumo_propio = True
+            # Marcar autorización especial como procesada para no afectar la siguiente venta
+            await database.execute(
+                "UPDATE transacciones SET estado = 'P' WHERE id = :id",
+                {"id": int(tx_row["id"])},
+            )
+
+        # En Consumo Propio: valor contable = $0 y medio de pago fijo CONSUMO PROPIO (20001), no editable
+        venta_total_final = 0.0 if es_consumo_propio else float(req.monto)
+        medio_pago_id_final = 20001 if es_consumo_propio else 1
+
         # 3. Armar atributos compatibles con Flutter / Java
         atributos: dict[str, Any] = {
             "cara": req.cara,
@@ -346,23 +424,29 @@ async def sale_finished(req: SaleFinishedRequest):
             "grado": grado,
             "surtidor": surtidor,
             "islas": "1",
-            "tipoVenta": -1,
+            "tipoVenta": tipo_venta_final,
+            "es_consumo_propio": es_consumo_propio,
+            "medio_pago_editable": not es_consumo_propio,
             "fidelizada": "N",
             "isCredito": False,
-            "isElectronica": True,
-            "vehiculo_placa": vc_placa or vc_attrs.get("vehiculo_placa", ""),
-            "personas_nombre": vc_attrs.get("personas_nombre", "CONSUMIDOR FINAL"),
+            "isElectronica": not es_consumo_propio,
+            "vehiculo_placa": tx_placa or vc_placa or vc_attrs.get("vehiculo_placa", ""),
+            "personas_nombre": "CONSUMO PROPIO EDS" if es_consumo_propio else vc_attrs.get("personas_nombre", "CONSUMIDOR FINAL"),
             "personas_identificacion": vc_attrs.get("personas_identificacion", "222222222222"),
             "responsables_nombre": responsable_nombre,
             "responsables_identificacion": responsable_ident,
             "origen": "lazo-express-go",
         }
+        if es_consumo_propio:
+            atributos["valor_referencia_surtidor"] = float(req.monto)
+            if tx_obs:
+                atributos["observacion"] = tx_obs
         # Preservar DatosFactura / statusPump / cliente si Flutter ya los guardó en ventas_curso
         for k in ("DatosFactura", "cliente", "statusPump", "factura_electronica", "isAppTerpel"):
             if k in vc_attrs:
                 atributos[k] = vc_attrs[k]
 
-        status_pump_flag = bool(atributos.get("statusPump", False))
+        status_pump_flag = True if es_consumo_propio else bool(atributos.get("statusPump", False))
 
         # 4. Insertar ct_movimientos (estado 'M' = pendiente / visible en Ventas sin resolver e Historial)
         mov_row = await database.fetch_one(
@@ -389,7 +473,7 @@ async def sale_finished(req: SaleFinishedRequest):
                 "fecha": now,
                 "consecutivo": consecutivo_num,
                 "responsables_id": responsable_id,
-                "venta_total": req.monto,
+                "venta_total": venta_total_final,
                 "equipos_id": equipo_id,
                 "atributos": json.dumps(atributos, ensure_ascii=False),
                 "jornadas_id": jornada_id,
@@ -401,7 +485,7 @@ async def sale_finished(req: SaleFinishedRequest):
         )
         movimiento_id = int(mov_row["id"])
 
-        # 5. Insertar detalle de combustible
+        # 5. Insertar detalle de combustible (conserva volumen real despachado para inventario)
         det_attrs = {"identificadorOrigen": config_id, "origen": "lazo-express-go"}
         await database.execute(
             """
@@ -419,15 +503,15 @@ async def sale_finished(req: SaleFinishedRequest):
                 "movimientos_id": movimiento_id,
                 "bodegas_id": bodega_id,
                 "cantidad": volumen,
-                "precio": precio,
+                "precio": 0.0 if es_consumo_propio else precio,
                 "fecha": now,
-                "sub_total": req.monto,
+                "sub_total": venta_total_final,
                 "productos_id": producto_id or None,
                 "atributos": json.dumps(det_attrs),
             },
         )
 
-        # 6. Insertar medio de pago por defecto (Efectivo = 1)
+        # 6. Insertar medio de pago (20001 = CONSUMO PROPIO en $0 si es consumo propio; 1 = EFECTIVO si es normal)
         await database.execute(
             """
             INSERT INTO ct_movimientos_medios_pagos (
@@ -435,14 +519,52 @@ async def sale_finished(req: SaleFinishedRequest):
                 valor_recibido, valor_cambio, valor_total,
                 numero_comprobante, moneda_local, trm
             ) VALUES (
-                1, :movimientos_id,
+                :medio_pago_id, :movimientos_id,
                 :valor_total, 0, :valor_total,
                 '', 'S', 0
             )
             """,
             {
+                "medio_pago_id": medio_pago_id_final,
                 "movimientos_id": movimiento_id,
-                "valor_total": req.monto,
+                "valor_total": venta_total_final,
+            },
+        )
+
+        # 6b. Registrar en ct_movimientos_cliente:
+        # sincronizado = 2 (resuelta) si ya fue gestionada en pista y NO está en contingencia,
+        # sincronizado = 3 (pendiente FE/cliente) si aún falta asignar datos o está en contingencia.
+        fe_data = atributos.get("DatosFactura") or atributos.get("factura_electronica") or {}
+        if not isinstance(fe_data, dict):
+            fe_data = {}
+        en_contingencia = bool(fe_data.get("pendiente_reconsulta_cliente", False))
+        ya_gestionada = bool(status_pump_flag or atributos.get("DatosFactura")) and not en_contingencia
+        sincronizado_cliente = 2 if ya_gestionada else 3
+
+        await database.execute(
+            """
+            INSERT INTO ct_movimientos_cliente (
+                id_venta, id_movimiento, id_jornada, fecha_movimiento,
+                ano, mes, dia, sincronizado,
+                tipo_documento, numero_documento, nombre_razon_social,
+                fecha_actualizacion_cliente, tipo_negocio
+            ) VALUES (
+                NULL, :id_movimiento, :id_jornada, :fecha,
+                :ano, :mes, :dia, :sincronizado,
+                13, :num_doc, :nombre_cliente,
+                :fecha, 1
+            )
+            """,
+            {
+                "id_movimiento": movimiento_id,
+                "id_jornada": jornada_id,
+                "fecha": now,
+                "ano": now.year,
+                "mes": now.month,
+                "dia": now.day,
+                "sincronizado": sincronizado_cliente,
+                "num_doc": str(fe_data.get("numeroDocumento") or atributos.get("personas_identificacion") or "222222222222"),
+                "nombre_cliente": str(fe_data.get("nombreRazonSocial") or atributos.get("personas_nombre") or "CONSUMIDOR FINAL"),
             },
         )
 

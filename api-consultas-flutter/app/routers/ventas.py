@@ -309,7 +309,19 @@ async def obtener_ventas_sin_resolver(
         offset_sql = (pagina - 1) * limite
         limit_sql = limite
 
-        count_query = "SELECT COUNT(*) FROM fnc_consultar_ventas_pendientes(:jornada_id, :promotor_id, 1000000)"
+        # Filtrar SOLO ventas realmente pendientes (excluye las ya resueltas con sincronizado = 2)
+        pendientes_where = """
+            WHERE (
+                ind_pendiente_asignar_cliente = true
+                OR ind_pendiente_resolver_datafono = true
+                OR ind_pendiente_resolver_adblue = true
+                OR estado_pagos IS NOT NULL
+                OR sincronizado IS NULL
+                OR sincronizado IN (3, 4)
+            )
+        """
+
+        count_query = f"SELECT COUNT(*) FROM fnc_consultar_ventas_pendientes(:jornada_id, :promotor_id, 1000000) {pendientes_where}"
         total_row = await database.fetch_one(
             count_query, 
             {"jornada_id": jornada_id, "promotor_id": promotor_id}
@@ -317,7 +329,7 @@ async def obtener_ventas_sin_resolver(
         total_registros = total_row[0] if total_row else 0
         
         # Consultar solo los registros que corresponden a la página usando offset y limit
-        query = "SELECT * FROM fnc_consultar_ventas_pendientes(:jornada_id, :promotor_id, 1000000) OFFSET :offset_sql LIMIT :limit_sql"
+        query = f"SELECT * FROM fnc_consultar_ventas_pendientes(:jornada_id, :promotor_id, 1000000) {pendientes_where} OFFSET :offset_sql LIMIT :limit_sql"
         rows_paginadas = await database.fetch_all(
             query, 
             {
@@ -927,6 +939,21 @@ async def actualizar_medios_pago(request: ActualizarMediosPagoRequest):
     """
     try:
         import json
+
+        # Guard: las ventas de CONSUMO PROPIO tienen medio de pago fijo ($0) y NO se pueden editar
+        mov_check = await database.fetch_one(
+            "SELECT atributos FROM ct_movimientos WHERE id = :mov_id LIMIT 1",
+            {"mov_id": request.movimiento_id},
+        )
+        if mov_check:
+            mov_attrs = parse_atributos(mov_check["atributos"])
+            if mov_attrs.get("es_consumo_propio") is True or mov_attrs.get("tipoVenta") == 3 or mov_attrs.get("medio_pago_editable") is False:
+                return {
+                    "success": False,
+                    "completado": False,
+                    "movimiento_id": request.movimiento_id,
+                    "message": "El medio de pago de un CONSUMO PROPIO no se puede modificar",
+                }
         
         # Construir el JSON con EXACTAMENTE la misma estructura que Java
         # Ver: MedioPagosConfirmarViewController.sendMedioPago()
@@ -1004,6 +1031,36 @@ async def actualizar_medios_pago(request: ActualizarMediosPagoRequest):
                     print(f"[API] ✓ Proceso GoPass finalizado para movimiento {request.movimiento_id}")
             except Exception as gp_err:
                 print(f"[API] Error finalizando proceso GoPass: {gp_err}")
+
+            # Marcar ct_movimientos_cliente.sincronizado = 2 (resuelta) para sacarla de Ventas sin resolver
+            try:
+                cli_exists = await database.fetch_one(
+                    "SELECT id_movimiento_cliente FROM ct_movimientos_cliente WHERE id_movimiento = :mov_id LIMIT 1",
+                    {"mov_id": request.movimiento_id},
+                )
+                if cli_exists:
+                    await database.execute(
+                        "UPDATE ct_movimientos_cliente SET sincronizado = 2, fecha_actualizacion_cliente = NOW() WHERE id_movimiento = :mov_id",
+                        {"mov_id": request.movimiento_id},
+                    )
+                else:
+                    await database.execute(
+                        """
+                        INSERT INTO ct_movimientos_cliente (
+                            id_venta, id_movimiento, fecha_movimiento,
+                            ano, mes, dia, sincronizado,
+                            tipo_documento, numero_documento, nombre_razon_social,
+                            fecha_actualizacion_cliente, tipo_negocio
+                        ) VALUES (
+                            NULL, :mov_id, NOW(),
+                            EXTRACT(YEAR FROM NOW())::int, EXTRACT(MONTH FROM NOW())::int, EXTRACT(DAY FROM NOW())::int,
+                            2, 13, '222222222222', 'CONSUMIDOR FINAL', NOW(), 1
+                        )
+                        """,
+                        {"mov_id": request.movimiento_id},
+                    )
+            except Exception as cli_err:
+                print(f"[API] Error marcando cliente resuelto: {cli_err}")
         
         return {
             "success": completado,
@@ -2267,3 +2324,215 @@ async def imprimir_venta(req: ImprimirVentaRequest):
     except Exception as e:
         print(f"[API] Error imprimiendo: {e}")
         return {"exito": False, "mensaje": f"Error: {str(e)}"}
+
+
+@router.get("/facturacion-electronica")
+async def listar_facturacion_electronica(
+    estado: str = Query("todas", description="todas | pendientes | emitidas"),
+    limite: int = Query(50, ge=1, le=200),
+):
+    """
+    Lista las ventas de la jornada activa con su estado de Facturación Electrónica
+    (ct_movimientos + ct_movimientos_cliente + ct_movimientos_detalles).
+    """
+    try:
+        jornada_row = await database.fetch_one(
+            "SELECT grupo_jornada FROM jornadas WHERE fecha_fin IS NULL ORDER BY id DESC LIMIT 1"
+        )
+        jornada_id = int(jornada_row["grupo_jornada"]) if jornada_row else None
+
+        where_jornada = "AND cm.jornadas_id = :jornada_id" if jornada_id else "AND cm.fecha >= CURRENT_DATE"
+        params = {"limite": limite}
+        if jornada_id:
+            params["jornada_id"] = jornada_id
+
+        query = f"""
+            SELECT
+                cm.id,
+                COALESCE(cm.prefijo, '') AS prefijo,
+                COALESCE(cm.consecutivo, 0) AS consecutivo,
+                cm.fecha,
+                COALESCE(cm.venta_total, 0) AS total,
+                cm.atributos,
+                COALESCE(p.descripcion, 'COMBUSTIBLE') AS producto,
+                COALESCE(cmd.cantidad, 0) AS cantidad,
+                COALESCE(cmd.precio, 0) AS precio,
+                cmc.sincronizado,
+                cmc.documento_cliente,
+                cmc.nombre_cliente
+            FROM ct_movimientos cm
+            LEFT JOIN LATERAL (
+                SELECT d.productos_id, d.cantidad, d.precio
+                FROM ct_movimientos_detalles d
+                WHERE d.movimientos_id = cm.id
+                ORDER BY d.id ASC
+                LIMIT 1
+            ) cmd ON TRUE
+            LEFT JOIN productos p ON p.id = cmd.productos_id
+            LEFT JOIN LATERAL (
+                SELECT c.sincronizado,
+                       COALESCE(c.numero_documento, '') AS documento_cliente,
+                       COALESCE(c.nombre_razon_social, '') AS nombre_cliente
+                FROM ct_movimientos_cliente c
+                WHERE c.id_movimiento = cm.id
+                ORDER BY c.id_movimiento_cliente DESC
+                LIMIT 1
+            ) cmc ON TRUE
+            WHERE cm.tipo IN ('017', '009')
+              {where_jornada}
+            ORDER BY cm.fecha DESC, cm.id DESC
+            LIMIT :limite
+        """
+        rows = await database.fetch_all(query=query, values=params)
+
+        items = []
+        emitidas = 0
+        pendientes = 0
+        monto_total = 0.0
+
+        for r in rows:
+            att = parse_atributos(r["atributos"])
+            fe_att = att.get("factura_electronica") if isinstance(att.get("factura_electronica"), dict) else {}
+            sinc = r["sincronizado"]
+            es_emitida = (sinc == 2)
+            if es_emitida:
+                emitidas += 1
+            else:
+                pendientes += 1
+
+            total_val = float(r["total"] or 0)
+            monto_total += total_val
+
+            doc_cli = (r["documento_cliente"] or fe_att.get("numeroDocumento") or fe_att.get("documentoCliente") or "").strip()
+            nom_cli = (r["nombre_cliente"] or fe_att.get("nombreRazonSocial") or fe_att.get("nombreComercial") or "").strip()
+            if not nom_cli and doc_cli == "222222222222":
+                nom_cli = "CONSUMIDOR FINAL"
+
+            estado_fe = "EMITIDA" if es_emitida else "PENDIENTE"
+            if estado == "pendientes" and es_emitida:
+                continue
+            if estado == "emitidas" and not es_emitida:
+                continue
+
+            cara_val = 0
+            try:
+                cara_val = int(att.get("cara", 0) or 0)
+            except Exception:
+                cara_val = 0
+
+            items.append({
+                "id": int(r["id"]),
+                "prefijo": r["prefijo"] or "",
+                "consecutivo": int(r["consecutivo"] or 0),
+                "fecha": r["fecha"].isoformat() if r["fecha"] else "",
+                "producto": r["producto"] or "COMBUSTIBLE",
+                "cantidad": float(r["cantidad"] or 0),
+                "precio": float(r["precio"] or 0),
+                "total": total_val,
+                "cara": cara_val,
+                "placa": str(att.get("vehiculo_placa") or att.get("placa") or ""),
+                "cliente_documento": doc_cli or "222222222222",
+                "cliente_nombre": nom_cli or "SIN ASIGNAR",
+                "sincronizado": int(sinc) if sinc is not None else 0,
+                "estado_fe": estado_fe,
+            })
+
+        return {
+            "exito": True,
+            "jornada_id": jornada_id,
+            "resumen": {
+                "total_ventas": emitidas + pendientes,
+                "emitidas": emitidas,
+                "pendientes": pendientes,
+                "monto_total": monto_total,
+            },
+            "ventas": items,
+        }
+    except Exception as e:
+        print(f"[API] Error en /ventas/facturacion-electronica: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/app-terpel")
+async def listar_ventas_app_terpel(
+    promotor_id: int = Query(0, description="0 para todos los promotores de la jornada"),
+    limite: int = Query(50, ge=1, le=200),
+):
+    """
+    Lista las ventas procesadas con APP TERPEL en la jornada activa.
+    Usa exactamente la función SQL de Java EE:
+    public.fnc_consultar_ventas_procesadas_appterpel(jornada_id, promotor_id, limite)
+    """
+    try:
+        jornada_row = await database.fetch_one(
+            "SELECT grupo_jornada FROM jornadas WHERE fecha_fin IS NULL ORDER BY id DESC LIMIT 1"
+        )
+        if not jornada_row:
+            return {
+                "exito": True,
+                "jornada_id": None,
+                "resumen": {"total_ventas": 0, "aprobadas": 0, "pendientes": 0, "rechazadas": 0, "monto_total": 0.0},
+                "ventas": [],
+            }
+
+        jornada_id = int(jornada_row["grupo_jornada"])
+        rows = await database.fetch_all(
+            "SELECT * FROM public.fnc_consultar_ventas_procesadas_appterpel(:jornada_id, :promotor_id, :limite)",
+            {"jornada_id": jornada_id, "promotor_id": promotor_id, "limite": limite},
+        )
+
+        ventas = []
+        aprobadas = 0
+        pendientes = 0
+        rechazadas = 0
+        monto_total = 0.0
+
+        for r in rows:
+            pago_estado = str(r["pago_estado"] or "").upper()
+            estado_proceso = str(r["estado_proceso"] or "").upper()
+            estado_comb = f"{pago_estado} {estado_proceso}"
+
+            if any(k in estado_comb for k in ("APROBAD", "PROCESAD", "EXITOS", "OK")):
+                aprobadas += 1
+            elif any(k in estado_comb for k in ("RECHAZ", "ERROR", "FALL", "CANCEL")):
+                rechazadas += 1
+            else:
+                pendientes += 1
+
+            total_val = float(r["total"] or 0)
+            monto_total += total_val
+
+            ventas.append({
+                "id": int(r["numero"] or 0),
+                "consecutivo": int(r["consecutivo"] or 0),
+                "fecha": r["fecha"].isoformat() if r["fecha"] else "",
+                "producto": r["producto"] or "COMBUSTIBLE",
+                "unidad_medida": r["unidad_medida"] or "GL",
+                "cantidad": float(r["cantidad"] or 0),
+                "precio": float(r["precio"] or 0),
+                "total": total_val,
+                "surtidor": int(r["surtidor"] or 0),
+                "cara": int(r["cara"] or 0),
+                "manguera": int(r["manguera"] or 0),
+                "operador": r["operador"] or "",
+                "razon_social": r["razon_social"] or "",
+                "nit": r["nit"] or "",
+                "pago_estado": r["pago_estado"] or "PENDIENTE",
+                "estado_proceso": r["estado_proceso"] or "EN PROCESO",
+            })
+
+        return {
+            "exito": True,
+            "jornada_id": jornada_id,
+            "resumen": {
+                "total_ventas": len(ventas),
+                "aprobadas": aprobadas,
+                "pendientes": pendientes,
+                "rechazadas": rechazadas,
+                "monto_total": monto_total,
+            },
+            "ventas": ventas,
+        }
+    except Exception as e:
+        print(f"[API] Error en /ventas/app-terpel: {e}")
+        raise HTTPException(status_code=500, detail=str(e))

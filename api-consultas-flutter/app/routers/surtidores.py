@@ -81,11 +81,15 @@ class TipoVentaRequest(BaseModel):
     monto: int = 0
     volumen: int = 0
     promotor_id: Optional[int] = None
+    placa: Optional[str] = None
+    observacion: Optional[str] = None
 
 @router.post("/tipo-venta")
 async def crear_tipo_venta(req: TipoVentaRequest):
     """
-    Crea una autorización especial (ej. Calibración) en transacciones.
+    Crea una autorización especial (1=Predeterminado, 2=Calibracion, 3=Consumo propio)
+    en tabla transacciones y, para Predeterminar/Consumo Propio, intenta enviar
+    la preautorización al surtidor real vía lazo-express-go (:8010).
     """
     try:
         exito = await SurtidoresService.crear_tipo_venta(
@@ -95,12 +99,58 @@ async def crear_tipo_venta(req: TipoVentaRequest):
             tipo_venta=req.tipo_venta,
             promotor_id=req.promotor_id,
             monto=req.monto,
-            volumen=req.volumen
+            volumen=req.volumen,
+            placa=req.placa,
+            observacion=req.observacion,
         )
-        if exito:
-            return {"exito": True, "mensaje": "Autorización registrada correctamente"}
-        else:
+        if not exito:
             return {"exito": False, "mensaje": "Error al registrar la autorización especial"}
+
+        # Intentar enviar preset en vivo a lazo-express-go si está activo
+        surtidor_notificado = False
+        if req.tipo_venta in (1, 3):
+            import os
+            import httpx
+
+            go_url = os.getenv("LAZO_GO_URL", "http://127.0.0.1:8010").rstrip("/")
+            go_key = os.getenv("LAZO_GO_API_KEY", "dev-change-me-in-production-32chars-min")
+            if req.monto > 0:
+                preset_tipo = "MONTO"
+                preset_valor = float(req.monto)
+            elif req.volumen > 0:
+                preset_tipo = "VOLUMEN"
+                preset_valor = float(req.volumen)
+            else:
+                preset_tipo = "FULL"
+                preset_valor = 0.0
+
+            try:
+                async with httpx.AsyncClient(timeout=3.0) as client:
+                    resp = await client.post(
+                        f"{go_url}/api/v1/pumps/preauthorize",
+                        headers={"X-API-Key": go_key, "Content-Type": "application/json"},
+                        json={
+                            "cara": req.cara,
+                            "manguera": req.manguera,
+                            "tipo": preset_tipo,
+                            "valor": preset_valor,
+                        },
+                    )
+                    if resp.status_code in (200, 201, 202):
+                        surtidor_notificado = True
+            except Exception as go_err:
+                print(f"[SURTIDORES] Aviso: lazo-express-go no respondió al preset: {go_err}")
+
+        msg = (
+            "Autorización registrada y enviada al surtidor"
+            if surtidor_notificado
+            else "Autorización registrada en BD (lista al descolgar manguera)"
+        )
+        return {
+            "exito": True,
+            "surtidor_notificado": surtidor_notificado,
+            "mensaje": msg,
+        }
     except Exception as e:
         print(f"[SURTIDORES] Error en crear_tipo_venta endpoint: {e}")
         raise HTTPException(status_code=500, detail=str(e))

@@ -548,3 +548,285 @@ async def finalizar_turno(req: FinalizarTurnoRequest):
         traceback.print_exc()
         print(f"[TURNOS] Error finalizando turno: {e}")
         return {"exito": False, "mensaje": str(e)}
+
+
+# ============================================================
+# INFORMACIÓN DE TURNO / CONSOLIDADO / SOBRES (sin LazoExpress Node)
+# ============================================================
+
+class CrearSobreRequest(BaseModel):
+    monto: float
+    observacion: str = ""
+    promotor_id: int = 0
+
+
+async def _resolver_jornada_activa():
+    row = await database.fetch_one(
+        """
+        SELECT j.grupo_jornada, j.personas_id, j.fecha_inicio,
+               COALESCE(p.nombre, '') AS nombre,
+               COALESCE(p.identificacion, '') AS identificacion
+        FROM jornadas j
+        LEFT JOIN personas p ON p.id = j.personas_id
+        WHERE j.fecha_fin IS NULL
+        ORDER BY j.id DESC
+        LIMIT 1
+        """
+    )
+    return dict(row) if row else None
+
+
+@router.get("/informacion")
+async def obtener_informacion_turno(promotor_id: int = 0):
+    """
+    Resumen completo del turno activo:
+      - promotor_id > 0: Información individual de ese promotor
+      - promotor_id == 0: Consolidado de toda la jornada activa
+    """
+    jornada = await _resolver_jornada_activa()
+    if not jornada:
+        return {"exito": False, "mensaje": "No hay turno activo"}
+
+    jornada_id = int(jornada["grupo_jornada"])
+    filtro_resp = "AND m.responsables_id = :pid" if promotor_id > 0 else ""
+    params = {"jid": jornada_id}
+    if promotor_id > 0:
+        params["pid"] = promotor_id
+
+    # 1. Ventas de combustible por producto
+    rows_comb = await database.fetch_all(
+        f"""
+        SELECT COALESCE(p.descripcion, 'COMBUSTIBLE') AS producto,
+               COUNT(DISTINCT m.id) AS ventas,
+               COALESCE(SUM(d.cantidad), 0) AS galones,
+               COALESCE(SUM(d.sub_total), 0) AS total
+        FROM ct_movimientos m
+        JOIN ct_movimientos_detalles d ON d.movimientos_id = m.id
+        LEFT JOIN productos p ON p.id = d.productos_id
+        WHERE m.jornadas_id = :jid AND m.tipo = '017' {filtro_resp}
+        GROUP BY COALESCE(p.descripcion, 'COMBUSTIBLE')
+        ORDER BY total DESC
+        """,
+        params,
+    )
+    por_producto = [
+        {
+            "producto": r["producto"],
+            "ventas": int(r["ventas"]),
+            "galones": float(r["galones"]),
+            "total": float(r["total"]),
+        }
+        for r in rows_comb
+    ]
+
+    # 2. Ventas de canastilla / market
+    row_can = await database.fetch_one(
+        f"""
+        SELECT COUNT(*) AS ventas, COALESCE(SUM(m.venta_total), 0) AS total
+        FROM ct_movimientos m
+        WHERE m.jornadas_id = :jid AND m.tipo = '009' {filtro_resp}
+        """,
+        params,
+    )
+    total_canastilla = float(row_can["total"]) if row_can else 0.0
+    ventas_canastilla = int(row_can["ventas"]) if row_can else 0
+
+    # 3. Desglose por medio de pago
+    rows_mp = await database.fetch_all(
+        f"""
+        SELECT COALESCE(mp.descripcion, 'EFECTIVO') AS medio,
+               COUNT(DISTINCT m.id) AS ventas,
+               COALESCE(SUM(mmp.valor_total), 0) AS total
+        FROM ct_movimientos m
+        JOIN ct_movimientos_medios_pagos mmp ON mmp.ct_movimientos_id = m.id
+        LEFT JOIN ct_medios_pagos mp ON mp.id = mmp.ct_medios_pagos_id
+        WHERE m.jornadas_id = :jid AND m.tipo IN ('017', '009') {filtro_resp}
+        GROUP BY COALESCE(mp.descripcion, 'EFECTIVO')
+        ORDER BY total DESC
+        """,
+        params,
+    )
+    por_medio_pago = [
+        {
+            "medio": r["medio"],
+            "ventas": int(r["ventas"]),
+            "total": float(r["total"]),
+        }
+        for r in rows_mp
+    ]
+
+    # 4. Sobres consignados (tipo = '018')
+    row_sob = await database.fetch_one(
+        f"""
+        SELECT COUNT(*) AS cantidad, COALESCE(SUM(m.venta_total), 0) AS total
+        FROM ct_movimientos m
+        WHERE m.jornadas_id = :jid AND m.tipo = '018' {filtro_resp}
+        """,
+        params,
+    )
+    cantidad_sobres = int(row_sob["cantidad"]) if row_sob else 0
+    total_sobres = float(row_sob["total"]) if row_sob else 0.0
+
+    total_combustible = sum(p["total"] for p in por_producto)
+    total_galones = sum(p["galones"] for p in por_producto)
+    ventas_combustible = sum(p["ventas"] for p in por_producto)
+    total_efectivo = sum(
+        mp["total"] for mp in por_medio_pago if "EFECTIVO" in mp["medio"].upper()
+    )
+
+    return {
+        "exito": True,
+        "jornada_id": jornada_id,
+        "es_consolidado": promotor_id == 0,
+        "promotor": jornada["nombre"] if promotor_id > 0 else "CONSOLIDADO ESTACIÓN",
+        "fecha_inicio": str(jornada["fecha_inicio"]),
+        "resumen": {
+            "total_combustible": total_combustible,
+            "total_galones": round(total_galones, 3),
+            "ventas_combustible": ventas_combustible,
+            "total_canastilla": total_canastilla,
+            "ventas_canastilla": ventas_canastilla,
+            "total_general": total_combustible + total_canastilla,
+            "cantidad_ventas": ventas_combustible + ventas_canastilla,
+            "total_efectivo": total_efectivo,
+            "cantidad_sobres": cantidad_sobres,
+            "total_sobres": total_sobres,
+            "efectivo_en_caja": max(0.0, total_efectivo - total_sobres),
+        },
+        "por_producto": por_producto,
+        "por_medio_pago": por_medio_pago,
+    }
+
+
+@router.get("/sobres")
+async def listar_sobres(promotor_id: int = 0):
+    """Lista los sobres consignados en el turno activo y el efectivo disponible en caja."""
+    jornada = await _resolver_jornada_activa()
+    if not jornada:
+        return {"exito": False, "mensaje": "No hay turno activo", "sobres": []}
+
+    jornada_id = int(jornada["grupo_jornada"])
+    filtro_resp = "AND m.responsables_id = :pid" if promotor_id > 0 else ""
+    params = {"jid": jornada_id}
+    if promotor_id > 0:
+        params["pid"] = promotor_id
+
+    rows = await database.fetch_all(
+        f"""
+        SELECT m.id, m.consecutivo, m.fecha, m.venta_total AS monto,
+               m.atributos, COALESCE(p.nombre, '') AS operador
+        FROM ct_movimientos m
+        LEFT JOIN personas p ON p.id = m.responsables_id
+        WHERE m.jornadas_id = :jid AND m.tipo = '018' {filtro_resp}
+        ORDER BY m.id DESC
+        """,
+        params,
+    )
+    sobres = []
+    for r in rows:
+        attrs = r["atributos"]
+        if isinstance(attrs, str):
+            try:
+                attrs = json.loads(attrs)
+            except Exception:
+                attrs = {}
+        elif not isinstance(attrs, dict):
+            attrs = {}
+        sobres.append(
+            {
+                "id": int(r["id"]),
+                "numero": int(r["consecutivo"] or 0),
+                "fecha": str(r["fecha"]),
+                "monto": float(r["monto"] or 0),
+                "observacion": attrs.get("observaciones", ""),
+                "operador": r["operador"],
+            }
+        )
+
+    ef_row = await database.fetch_one(
+        f"""
+        SELECT COALESCE(SUM(mmp.valor_total), 0) AS total_efectivo
+        FROM ct_movimientos m
+        JOIN ct_movimientos_medios_pagos mmp ON mmp.ct_movimientos_id = m.id
+        LEFT JOIN ct_medios_pagos mp ON mp.id = mmp.ct_medios_pagos_id
+        WHERE m.jornadas_id = :jid AND m.tipo IN ('017', '009')
+          AND UPPER(COALESCE(mp.descripcion, 'EFECTIVO')) LIKE '%EFECTIVO%' {filtro_resp}
+        """,
+        params,
+    )
+    total_efectivo = float(ef_row["total_efectivo"]) if ef_row else 0.0
+    total_sobres = sum(s["monto"] for s in sobres)
+
+    return {
+        "exito": True,
+        "jornada_id": jornada_id,
+        "total_efectivo": total_efectivo,
+        "total_sobres": total_sobres,
+        "efectivo_disponible": max(0.0, total_efectivo - total_sobres),
+        "sobres": sobres,
+    }
+
+
+@router.post("/sobres")
+async def crear_sobre(req: CrearSobreRequest):
+    """Registra una nueva consignación de sobre (ct_movimientos tipo='018')."""
+    if req.monto <= 0:
+        return {"exito": False, "mensaje": "El monto del sobre debe ser mayor a 0"}
+
+    jornada = await _resolver_jornada_activa()
+    if not jornada:
+        return {"exito": False, "mensaje": "No hay turno activo"}
+
+    jornada_id = int(jornada["grupo_jornada"])
+    responsable_id = req.promotor_id if req.promotor_id > 0 else int(jornada["personas_id"])
+    emp_row = await database.fetch_one("SELECT id FROM empresas ORDER BY id ASC LIMIT 1")
+    empresa_id = int(emp_row["id"]) if emp_row else 1
+    eq_row = await database.fetch_one("SELECT id FROM equipos ORDER BY id ASC LIMIT 1")
+    equipo_id = int(eq_row["id"]) if eq_row else None
+
+    cnt_row = await database.fetch_one(
+        "SELECT COUNT(*) + 1 AS num FROM ct_movimientos WHERE jornadas_id = :jid AND tipo = '018'",
+        {"jid": jornada_id},
+    )
+    num_sobre = int(cnt_row["num"]) if cnt_row else 1
+    now = datetime.now()
+    atributos = {
+        "observaciones": req.observacion.strip(),
+        "numero_sobre": num_sobre,
+        "responsables_nombre": jornada["nombre"],
+    }
+
+    row = await database.fetch_one(
+        """
+        INSERT INTO ct_movimientos (
+            empresas_id, tipo, estado_movimiento, estado, fecha,
+            consecutivo, responsables_id, personas_id,
+            costo_total, venta_total, impuesto_total, descuento_total,
+            sincronizado, equipos_id, atributos, impreso, uso_dolar,
+            jornadas_id, prefijo, tipo_negocio
+        ) VALUES (
+            :empresas_id, '018', '018001', 'A', :fecha,
+            :consecutivo, :responsables_id, :responsables_id,
+            0, :monto, 0, 0,
+            '0', :equipos_id, CAST(:atributos AS json), 'N', 0,
+            :jornadas_id, 'SOB', 1
+        )
+        RETURNING id
+        """,
+        {
+            "empresas_id": empresa_id,
+            "fecha": now,
+            "consecutivo": num_sobre,
+            "responsables_id": responsable_id,
+            "monto": req.monto,
+            "equipos_id": equipo_id,
+            "atributos": json.dumps(atributos, ensure_ascii=False),
+            "jornadas_id": jornada_id,
+        },
+    )
+    return {
+        "exito": True,
+        "mensaje": f"Sobre #{num_sobre} registrado correctamente",
+        "sobre_id": int(row["id"]),
+        "numero": num_sobre,
+    }
