@@ -119,6 +119,7 @@ def enviar_a_7011_y_opcionalmente_imprimir(
     try:
         _log("[FE-7011] Enviando a EnviarDatosMovimientoDian...")
         response_7011 = client.enviar_datos_movimiento_dian(payload)
+        print(f"[FE-7011] Respuesta 7011 (mov={identificador_movimiento}): {response_7011}")
         _log("[FE-7011] Respuesta 7011 recibida OK")
         error_7011 = None
     except Exception as e:
@@ -159,30 +160,44 @@ def _disparar_impresion(identificador_movimiento: int, tipo_reporte: str) -> boo
     - Si PRINT_SERVICE_URL está definido: POST .../print-ticket/sales (formato api-consultas / 8001).
     - Si no: POST LAZOEXPRESS_URL/api/imprimir/:reporte (formato LazoExpress 7010).
     """
+    import time
     import httpx
-    use_print_service = os.environ.get("PRINT_SERVICE_URL", "").strip()
-    if use_print_service:
-        url = f"{use_print_service.rstrip('/')}/print-ticket/sales"
-        body = {
-            "movement_id": identificador_movimiento,
-            "flow_type": "CONSULTAR_VENTAS",
-            "report_type": tipo_reporte,
-            "body": {},
-        }
-        logger.info("[FE-7011] POST impresión (print-ticket): %s movement_id=%s", url, identificador_movimiento)
-    else:
-        url = f"{LAZOEXPRESS_BASE.rstrip('/')}/api/imprimir/{tipo_reporte}"
-        body = {"identificadorMovimiento": identificador_movimiento}
-        logger.info("[FE-7011] POST impresión (LazoExpress): %s identificadorMovimiento=%s", url, identificador_movimiento)
-    try:
-        with httpx.Client(timeout=15.0) as client:
-            r = client.post(url, json=body)
-            if r.status_code == 200:
-                logger.info("[FE-7011] Impresión OK movimiento=%s (%s)", identificador_movimiento, tipo_reporte)
-                return True
-            logger.warning("[FE-7011] Impresión falló %s: %s", r.status_code, r.text[:300])
-    except Exception as e:
-        logger.warning("[FE-7011] Error disparando impresión: %s", e)
+    use_print_service = os.environ.get("PRINT_SERVICE_URL", PRINT_SERVICE_URL).strip() or "http://127.0.0.1:8001"
+    url = f"{use_print_service.rstrip('/')}/print-ticket/sales"
+    body = {
+        "movement_id": identificador_movimiento,
+        "flow_type": "CONSULTAR_VENTAS",
+        "report_type": tipo_reporte,
+        "body": {},
+    }
+
+    # ms-pos-print-ticket tiene TIEMPO_VALIDACION_FE = 40s: si la venta es reciente (<40s)
+    # y GuroSoft/DIAN aún no emite el CUFE, responde 400 (CufeNotFound) para no imprimir
+    # sin CUFE. Reintentamos de forma escalonada hasta que salga el CUFE o pase la ventana de 40s.
+    esperas = [3.0, 5.0, 7.0, 8.0, 9.0, 10.0]
+    total_intentos = len(esperas)
+
+    for idx, espera in enumerate(esperas, start=1):
+        time.sleep(espera)
+        logger.info(
+            "[FE-7011] POST impresión (print-ticket intento %d/%d): %s movement_id=%s",
+            idx,
+            total_intentos,
+            url,
+            identificador_movimiento,
+        )
+        try:
+            with httpx.Client(timeout=25.0) as client:
+                r = client.post(url, json=body)
+                if r.status_code == 200:
+                    logger.info("[FE-7011] Impresión OK movimiento=%s (%s) en intento %d", identificador_movimiento, tipo_reporte, idx)
+                    return True
+                logger.warning("[FE-7011] Impresión esperando CUFE/validación (intento %d/%d) %s: %s", idx, total_intentos, r.status_code, r.text[:220])
+        except httpx.ConnectError:
+            logger.warning("[FE-7011] Servicio de impresión no disponible en %s", url)
+            return False
+        except Exception as e:
+            logger.warning("[FE-7011] Error disparando impresión (intento %d/%d): %s", idx, total_intentos, e)
     return False
 
 

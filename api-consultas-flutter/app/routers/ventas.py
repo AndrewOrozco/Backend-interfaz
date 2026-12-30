@@ -2201,30 +2201,116 @@ class ImprimirVentaRequest(BaseModel):
     report_type: str = "FACTURA"
 
 async def _build_payload_fe_from_atributos(movimiento_id: int, atributos: dict) -> dict | None:
-    """Construye payload para 7011 desde ct_movimientos.atributos (factura_electronica + venta).
-    Incluye medios de pago desde ct_movimientos_medios_pagos (como Java)."""
+    """Construye el payload completo IFacturaMovimiento para 7011 usando
+    fnc_obtener_info_venta_movimiento_mod(movimiento_id) + cliente enriquecido
+    de ct_movimientos.atributos['factura_electronica'] (con extraData, codigoSAP, etc.)."""
+    import json as _json
+
     fe = atributos.get("factura_electronica")
     if not fe or not isinstance(fe, dict):
-        return None
+        # Fallback: usar atributos['cliente'] si ya existe
+        cli_att = atributos.get("cliente")
+        if isinstance(cli_att, dict) and cli_att:
+            fe = cli_att
+        else:
+            return None
     if not atributos.get("statusPump"):
         return None
+
     cliente = dict(fe)
-    # Asegurar campos que espera el 7011
     if "numeroDocumento" not in cliente and "documentoCliente" in cliente:
         cliente["numeroDocumento"] = str(cliente["documentoCliente"])
     if "tipoDocumento" not in cliente and "identificacion_cliente" in cliente:
         cliente["tipoDocumento"] = cliente["identificacion_cliente"]
+    # Normalizar tipoDocumento para Consumidor Final (DIAN usa 13, no 31)
+    if str(cliente.get("numeroDocumento", "")).strip() == "222222222222":
+        cliente["tipoDocumento"] = 13
+        cliente["identificacion_cliente"] = 13
 
-    payload = {
-        "venta": {"identificadorMovimiento": movimiento_id},
-        "cliente": cliente,
-        "identificadorMovimiento": movimiento_id,
-    }
+    # 1. Obtener estructura oficial completa desde PostgreSQL (igual que Java / ms-pos-print-ticket)
+    payload: dict = {}
+    try:
+        fnc_row = await database.fetch_one(
+            "SELECT fnc_obtener_info_venta_movimiento_mod(:mov_id) AS info",
+            {"mov_id": movimiento_id},
+        )
+        if fnc_row and fnc_row["info"]:
+            raw_info = fnc_row["info"]
+            payload = _json.loads(raw_info) if isinstance(raw_info, str) else dict(raw_info)
+    except Exception as e:
+        print(f"[API] Error ejecutando fnc_obtener_info_venta_movimiento_mod({movimiento_id}): {e}")
 
-    # ── Incluir pagos (medios de pago) como Java ──
+    if not payload or not isinstance(payload.get("venta"), dict):
+        # Fallback mínimo solo si la función SQL falló
+        payload = {
+            "venta": {"identificadorMovimiento": movimiento_id},
+            "identificadorMovimiento": movimiento_id,
+        }
+
+    # 2. Enriquecer cliente con datos completos consultados en 7011 (extraData, codigoSAP, etc.)
+    cliente_sql = payload.get("cliente")
+    if isinstance(cliente_sql, dict):
+        merged_cliente = {**cliente_sql, **cliente}
+    else:
+        merged_cliente = cliente
+    payload["cliente"] = merged_cliente
+    payload["identificadorMovimiento"] = movimiento_id
+
+    # 3. Sincronizar campos de tercero y resolución en payload['venta']
+    venta = payload.get("venta")
+    if isinstance(venta, dict):
+        venta["identificadorMovimiento"] = movimiento_id
+        if "tipoNegocio" not in venta:
+            venta["tipoNegocio"] = venta.get("tipo_negocio") or 1
+        if "tipoNegocioValor" not in venta:
+            venta["tipoNegocioValor"] = "COMBUSTIBLE"
+        if merged_cliente.get("numeroDocumento"):
+            venta["tercero_nit"] = str(merged_cliente["numeroDocumento"])
+        if merged_cliente.get("nombreRazonSocial") or merged_cliente.get("nombreComercial"):
+            venta["tercero_nombre"] = (
+                merged_cliente.get("nombreRazonSocial")
+                or merged_cliente.get("nombreComercial")
+            )
+        if merged_cliente.get("correoElectronico"):
+            venta["tercero_correo"] = merged_cliente["correoElectronico"]
+        if merged_cliente.get("tipoDocumento"):
+            venta["tercero_tipo_documento"] = merged_cliente["tipoDocumento"]
+        if merged_cliente.get("codigoSAP"):
+            venta["tercero_codigo_sap"] = merged_cliente["codigoSAP"]
+        if not venta.get("tercero_responsabilidad_fiscal"):
+            venta["tercero_responsabilidad_fiscal"] = str(
+                merged_cliente.get("tipoResponsabilidad") or "R-99-PN"
+            )
+        if not venta.get("tercero_tipo_persona"):
+            venta["tercero_tipo_persona"] = merged_cliente.get("identificadorTipoPersona") or 2
+
+        # Completar consecutivoInicial / consecutivoFinal / consecutivoActual desde tabla consecutivos
+        if not venta.get("consecutivoInicial") or not venta.get("consecutivoFinal"):
+            try:
+                cons_row = await database.fetch_one(
+                    """
+                    SELECT c.id, c.prefijo, c.consecutivo_inicial, c.consecutivo_final, c.consecutivo_actual
+                    FROM ct_movimientos m
+                    LEFT JOIN ct_consecutivos c ON c.id = m.consecutivo_id
+                    WHERE m.id = :mov_id
+                    """,
+                    {"mov_id": movimiento_id},
+                )
+                if cons_row and cons_row["consecutivo_inicial"] is not None:
+                    venta["consecutivoInicial"] = int(cons_row["consecutivo_inicial"])
+                    venta["consecutivoFinal"] = int(cons_row["consecutivo_final"])
+                    venta["consecutivoActual"] = int(cons_row["consecutivo_actual"] or venta.get("consecutivo") or 1)
+                    venta["consecutivo_id"] = int(cons_row["id"])
+                    if cons_row["prefijo"]:
+                        venta["prefijo"] = str(cons_row["prefijo"])
+            except Exception as ce:
+                print(f"[API] Error completando resolución para mov {movimiento_id}: {ce}")
+
+    # 4. Asegurar pagos con `medios_pagos_id` (requerido por HO FEController formatXmlFactura)
     try:
         pagos_rows = await database.fetch_all(
-            """SELECT cmmp.id, cmmp.valor_total, cmmp.ct_medios_pagos_id, cmp.descripcion
+            """SELECT cmmp.id, cmmp.valor_total, cmmp.valor_recibido, cmmp.valor_cambio,
+                      cmmp.ct_medios_pagos_id, cmp.descripcion
                FROM ct_movimientos_medios_pagos cmmp
                INNER JOIN ct_medios_pagos cmp ON cmmp.ct_medios_pagos_id = cmp.id
                WHERE cmmp.ct_movimientos_id = :mov_id""",
@@ -2234,16 +2320,28 @@ async def _build_payload_fe_from_atributos(movimiento_id: int, atributos: dict) 
             payload["pagos"] = [
                 {
                     "id": r["id"],
+                    "medios_pagos_id": int(r["ct_medios_pagos_id"]),
+                    "medioPagoId": int(r["ct_medios_pagos_id"]),
+                    "medios_pagos_descripcion": r["descripcion"] or "EFECTIVO",
+                    "descripcion": r["descripcion"] or "EFECTIVO",
+                    "valor": float(r["valor_total"]) if r["valor_total"] else 0,
                     "valor_total": float(r["valor_total"]) if r["valor_total"] else 0,
-                    "medioPagoId": r["ct_medios_pagos_id"],
-                    "descripcion": r["descripcion"] or "",
+                    "recibido": str(float(r["valor_recibido"] or r["valor_total"] or 0)),
+                    "cambio": float(r["valor_cambio"]) if r["valor_cambio"] else 0,
+                    "formaDePago": "CONTADO",
                 }
                 for r in pagos_rows
             ]
-            print(f"[API] Payload FE enriquecido con {len(pagos_rows)} medio(s) de pago")
     except Exception as e:
         print(f"[API] Error obteniendo pagos para mov {movimiento_id}: {e}")
 
+    print(
+        f"[API] Payload FE completo mov={movimiento_id}: "
+        f"prefijo={payload.get('venta', {}).get('prefijo')} "
+        f"consecutivo={payload.get('venta', {}).get('consecutivo')} "
+        f"detalles={len(payload.get('detalle') or [])} "
+        f"pagos={len(payload.get('pagos') or [])}"
+    )
     return payload
 
 
@@ -2463,6 +2561,121 @@ async def listar_facturacion_electronica(
     except Exception as e:
         print(f"[API] Error en /ventas/facturacion-electronica: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/reenviar-fe/{movimiento_id}")
+async def reenviar_factura_electronica(movimiento_id: int):
+    """
+    Envía o reenvía una venta específica al servicio de Facturación Electrónica (puerto 7011 / GuruSoft)
+    y reporta claramente si fue EMITIDA con éxito o RECHAZADA (con motivo), sin imprimir tirilla vacía.
+    """
+    try:
+        row = await database.fetch_one(
+            "SELECT id, atributos FROM ct_movimientos WHERE id = :mid LIMIT 1",
+            {"mid": movimiento_id},
+        )
+        if not row:
+            return {"exito": False, "estado": "ERROR", "mensaje": f"Movimiento #{movimiento_id} no encontrado"}
+
+        att = parse_atributos(row["atributos"])
+        fe_cli = att.get("factura_electronica") if isinstance(att.get("factura_electronica"), dict) else (
+            att.get("cliente") if isinstance(att.get("cliente"), dict) else {}
+        )
+        cli_row = await database.fetch_one(
+            "SELECT numero_documento, nombre_razon_social, tipo_documento FROM ct_movimientos_cliente WHERE id_movimiento = :mid ORDER BY id_movimiento_cliente DESC LIMIT 1",
+            {"mid": movimiento_id},
+        )
+        doc_cli = str((cli_row["numero_documento"] if cli_row else None) or fe_cli.get("numeroDocumento") or "222222222222")
+        nom_cli = str((cli_row["nombre_razon_social"] if cli_row else None) or fe_cli.get("nombreRazonSocial") or "CONSUMIDOR FINAL")
+        tipo_doc = int((cli_row["tipo_documento"] if cli_row and cli_row["tipo_documento"] else None) or fe_cli.get("tipoDocumento") or 13)
+
+        cliente_payload = dict(fe_cli) if fe_cli else {}
+        cliente_payload.setdefault("numeroDocumento", doc_cli)
+        cliente_payload.setdefault("documentoCliente", doc_cli)
+        cliente_payload.setdefault("tipoDocumento", tipo_doc)
+        cliente_payload.setdefault("nombreRazonSocial", nom_cli)
+        cliente_payload.setdefault("nombreComercial", nom_cli)
+
+        payload_fe = {
+            "venta": {"identificadorMovimiento": movimiento_id},
+            "cliente": cliente_payload,
+            "identificadorMovimiento": movimiento_id,
+        }
+
+        pagos_rows = await database.fetch_all(
+            """SELECT cmmp.id, cmmp.valor_total, cmmp.ct_medios_pagos_id, cmp.descripcion
+               FROM ct_movimientos_medios_pagos cmmp
+               INNER JOIN ct_medios_pagos cmp ON cmmp.ct_medios_pagos_id = cmp.id
+               WHERE cmmp.ct_movimientos_id = :mov_id""",
+            {"mov_id": movimiento_id},
+        )
+        if pagos_rows:
+            payload_fe["pagos"] = [
+                {
+                    "id": r["id"],
+                    "valor_total": float(r["valor_total"]) if r["valor_total"] else 0,
+                    "medioPagoId": r["ct_medios_pagos_id"],
+                    "descripcion": r["descripcion"] or "",
+                }
+                for r in pagos_rows
+            ]
+
+        from backend_fe_7011.fe_flow import enviar_a_7011_y_opcionalmente_imprimir
+        from backend_fe_7011.fe_7011_client import FE7011Client
+
+        host = await get_host_from_db(database)
+        base_url = ServiciosTerpel.url_base_7011(host)
+        fe_client = FE7011Client(base_url=base_url)
+
+        print(f"[API] [FE-7011] Reenviando venta #{movimiento_id} a {base_url}")
+        result = enviar_a_7011_y_opcionalmente_imprimir(
+            payload_fe,
+            imprimir_despues=False,
+            identificador_movimiento=movimiento_id,
+            tipo_reporte="FACTURA-ELECTRONICA",
+            fe_client=fe_client,
+        )
+
+        if result.get("ok"):
+            # Marcar como EMITIDA (sincronizado = 2)
+            cli_exists = await database.fetch_one(
+                "SELECT id_movimiento_cliente FROM ct_movimientos_cliente WHERE id_movimiento = :mid LIMIT 1",
+                {"mid": movimiento_id},
+            )
+            if cli_exists:
+                await database.execute(
+                    "UPDATE ct_movimientos_cliente SET sincronizado = 2, fecha_actualizacion_cliente = NOW() WHERE id_movimiento = :mid",
+                    {"mid": movimiento_id},
+                )
+            else:
+                await database.execute(
+                    """INSERT INTO ct_movimientos_cliente (
+                        id_venta, id_movimiento, fecha_movimiento,
+                        ano, mes, dia, sincronizado,
+                        tipo_documento, numero_documento, nombre_razon_social,
+                        fecha_actualizacion_cliente, tipo_negocio
+                    ) VALUES (
+                        NULL, :mid, NOW(),
+                        EXTRACT(YEAR FROM NOW())::int, EXTRACT(MONTH FROM NOW())::int, EXTRACT(DAY FROM NOW())::int,
+                        2, :tdoc, :ndoc, :nom, NOW(), 1
+                    )""",
+                    {"mid": movimiento_id, "tdoc": tipo_doc, "ndoc": doc_cli, "nom": nom_cli},
+                )
+            return {
+                "exito": True,
+                "estado": "EMITIDA",
+                "mensaje": f"FE #{movimiento_id} enviada y aceptada correctamente",
+            }
+
+        err = str(result.get("error") or result.get("detail") or "Rechazada por el proveedor FE (7011)")
+        return {
+            "exito": False,
+            "estado": "RECHAZADA",
+            "mensaje": err,
+        }
+    except Exception as e:
+        print(f"[API] Error reenviando FE #{movimiento_id}: {e}")
+        return {"exito": False, "estado": "RECHAZADA", "mensaje": f"Error enviando FE: {str(e)}"}
 
 
 @router.get("/app-terpel")

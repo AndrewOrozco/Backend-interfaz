@@ -22,6 +22,7 @@ from datetime import datetime
 
 from app.database import database
 from app.config import settings
+from app.ws_notifications import notification_hub
 
 router = APIRouter()
 
@@ -227,110 +228,101 @@ async def validar_promotor(req: ValidarPromotorRequest):
 @router.post("/iniciar")
 async def iniciar_turno(req: IniciarTurnoRequest):
     """
-    Iniciar turno (jornada) de un promotor.
-    Java: TurnosIniciarViewController.enviarInicioTurno()
-    → POST http://localhost:8010/api/jornada/iniciar
+    Iniciar turno (jornada) de un promotor directamente en PostgreSQL
+    (sin depender del viejo LazoExpress Node 8010).
     """
     try:
-        # Obtener equipos_id y empresas_id
-        equipo_row = await database.fetch_one("SELECT id, empresas_id FROM equipos LIMIT 1")
-        if not equipo_row:
-            return {"exito": False, "mensaje": "No se encontró información del equipo"}
+        equipo_row = await database.fetch_one("SELECT id FROM equipos LIMIT 1")
+        equipos_id = int(equipo_row["id"]) if equipo_row else 1
 
-        equipos_id = int(equipo_row["id"])
-        empresas_id = int(equipo_row["empresas_id"])
-
-        # Verificar si ya hay un turno principal activo
+        # Verificar si este promotor ya tiene un turno activo
         jornada_existente = await database.fetch_one(
             "SELECT grupo_jornada FROM jornadas WHERE fecha_fin IS NULL AND personas_id = :pid LIMIT 1",
-            values={"pid": req.personas_id}
+            values={"pid": req.personas_id},
         )
         if jornada_existente:
             return {"exito": False, "mensaje": "Este promotor ya tiene un turno activo"}
 
-        # Determinar si es turno principal (no hay nadie activo aún)
+        # Si ya existe otro turno abierto en la estación, hereda el mismo grupo_jornada
         turno_activo = await database.fetch_one(
-            "SELECT id FROM jornadas WHERE fecha_fin IS NULL LIMIT 1"
+            "SELECT grupo_jornada FROM jornadas WHERE fecha_fin IS NULL ORDER BY id ASC LIMIT 1"
         )
         es_principal = turno_activo is None
 
-        # Construir JSON para LazoExpress 8010 (mismo formato que Java)
-        fecha_inicio = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        body = {
-            "personas_id": req.personas_id,
-            "fecha_inicio": fecha_inicio,
-            "equipos_id": equipos_id,
-            "empresas_id": empresas_id,
-        }
-
-        if req.surtidores:
-            body["surtidores"] = req.surtidores
+        now = datetime.now()
+        if turno_activo and turno_activo["grupo_jornada"]:
+            grupo_jornada = int(turno_activo["grupo_jornada"])
+        else:
+            # Formato oficial Terpel: YYMMDD0101 (si ya hubo turno hoy, incrementa +1)
+            base_hoy = int(now.strftime("%y%m%d") + "0101")
+            max_hoy = await database.fetch_one(
+                "SELECT MAX(grupo_jornada) AS m FROM jornadas WHERE grupo_jornada >= :b AND grupo_jornada < :b_end",
+                values={"b": base_hoy, "b_end": base_hoy + 99},
+            )
+            if max_hoy and max_hoy["m"]:
+                grupo_jornada = int(max_hoy["m"]) + 1
+            else:
+                grupo_jornada = base_hoy
 
         atributos = {
             "saldo": req.saldo,
-            "totalizadoresIniciales": None,
+            "totalizadoresIniciales": req.totalizadores if (es_principal and req.totalizadores) else None,
+            "surtidores": req.surtidores or [],
+            "origen": "api-consultas-flutter",
         }
 
-        if es_principal and req.totalizadores:
-            atributos["totalizadoresIniciales"] = req.totalizadores
-
-        body["atributos"] = atributos
-        body["ajustePeriodico"] = None
-
-        print(f"[TURNOS] Iniciando turno para persona {req.personas_id}")
-        print(f"[TURNOS] POST http://{LAZO_HOST}:8010/api/jornada/iniciar")
-        print(f"[TURNOS] Body: {json.dumps(body, indent=2, default=str)[:1000]}")
-
-        url = f"http://{LAZO_HOST}:8010/api/jornada/iniciar"
-
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(
-                url,
-                json=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "Accept-Encoding": "identity",
+        async with database.transaction():
+            # `jornadas` tiene restricción UNIQUE(personas_id) (`jornadas_ak_1`):
+            # eliminar cualquier jornada ya cerrada (`fecha_fin IS NOT NULL`) de este promotor
+            await database.execute(
+                "DELETE FROM jornadas WHERE personas_id = :pid AND fecha_fin IS NOT NULL",
+                values={"pid": req.personas_id},
+            )
+            next_row = await database.fetch_one("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM jornadas")
+            next_id = int(next_row["next_id"]) if next_row else 1
+            await database.execute(
+                """
+                INSERT INTO jornadas (
+                    id, personas_id, fecha_inicio, fecha_fin, sincronizado,
+                    grupo_jornada, saldo, equipos_id, atributos
+                ) VALUES (
+                    :id, :personas_id, :fecha_inicio, NULL, 0,
+                    :grupo_jornada, :saldo, :equipos_id, CAST(:atributos AS json)
+                )
+                """,
+                values={
+                    "id": next_id,
+                    "personas_id": req.personas_id,
+                    "fecha_inicio": now,
+                    "grupo_jornada": grupo_jornada,
+                    "saldo": req.saldo,
+                    "equipos_id": equipos_id,
+                    "atributos": json.dumps(atributos, default=str),
                 },
             )
 
-        print(f"[TURNOS] Response status: {response.status_code}")
+        prom_row = await database.fetch_one(
+            "SELECT nombre FROM personas WHERE id = :pid LIMIT 1",
+            values={"pid": req.personas_id},
+        )
+        prom_nombre = str(prom_row["nombre"]) if prom_row and prom_row["nombre"] else f"Promotor #{req.personas_id}"
 
-        # LazoExpress retorna 200 o 201 en éxito
-        if response.status_code not in (200, 201):
-            texto = response.text
-            print(f"[TURNOS] Error: {texto[:500]}")
-            return {"exito": False, "mensaje": f"Error del servidor: {texto[:200]}"}
+        await notification_hub.broadcast({
+            "type": "turno_iniciado",
+            "severity": "success",
+            "title": "Turno iniciado",
+            "message": f"{prom_nombre} • Jornada {grupo_jornada}",
+            "grupo_jornada": grupo_jornada,
+            "personas_id": req.personas_id,
+        })
 
-        data = response.json()
-        print(f"[TURNOS] Response: {json.dumps(data, indent=2, default=str)[:500]}")
+        print(f"[TURNOS] Turno iniciado OK en PostgreSQL. persona={req.personas_id}, grupo_jornada={grupo_jornada}")
+        return {
+            "exito": True,
+            "grupo_jornada": grupo_jornada,
+            "mensaje": "Turno iniciado correctamente",
+        }
 
-        # Buscar grupo_jornada/turno en la respuesta
-        grupo_jornada = None
-        if "data" in data and isinstance(data["data"], dict):
-            grupo_jornada = data["data"].get("turno")
-
-        if grupo_jornada is not None:
-            print(f"[TURNOS] Turno iniciado OK. grupo_jornada={grupo_jornada}")
-            return {
-                "exito": True,
-                "grupo_jornada": grupo_jornada,
-                "mensaje": "Turno iniciado correctamente",
-            }
-        else:
-            # Puede ser un mensaje informativo (ej: "SU TURNO ES ...")
-            mensaje = data.get("mensaje", data.get("mensajeError", "Respuesta inesperada"))
-            print(f"[TURNOS] Respuesta sin turno: {mensaje}")
-            return {
-                "exito": False,
-                "mensaje": mensaje,
-            }
-
-    except httpx.ConnectError:
-        msg = "No se pudo conectar a LazoExpress (8010)"
-        print(f"[TURNOS] {msg}")
-        return {"exito": False, "mensaje": msg}
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -392,157 +384,114 @@ async def obtener_turnos_activos():
 @router.put("/finalizar")
 async def finalizar_turno(req: FinalizarTurnoRequest):
     """
-    Finalizar turno (jornada) de uno o varios promotores.
-    Java: TurnosFinalizarViewController.ejecutaLoginRemoto()
-    → PUT http://localhost:8010/api/jornada/finalizar
-    
-    Flujo:
-    1. Para cada persona, obtener su jornada activa y datos
-    2. Construir JSON Array con el formato que espera LazoExpress
-    3. Enviar PUT al 8010
-    4. Si es principal, incluir totalizadoresFinales
+    Finalizar turno (jornada) de uno o varios promotores directamente en PostgreSQL
+    (sin depender del viejo LazoExpress Node 8010).
     """
     try:
-        # Obtener equipos_id y empresas_id
-        equipo_row = await database.fetch_one("SELECT id, empresas_id FROM equipos LIMIT 1")
-        if not equipo_row:
-            return {"exito": False, "mensaje": "No se encontró información del equipo"}
-
-        equipos_id = int(equipo_row["id"])
-        empresas_id = int(equipo_row["empresas_id"])
-        fecha_fin = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        # Determinar quién es el principal (el primero con turno activo)
+        now = datetime.now()
         principal_row = await database.fetch_one(
             "SELECT personas_id FROM jornadas WHERE fecha_fin IS NULL ORDER BY fecha_inicio ASC LIMIT 1"
         )
         principal_id = int(principal_row["personas_id"]) if principal_row else None
 
-        # Construir array de personas para el cierre
-        personas_cierre = []
+        # Si req.personas viene vacío, cerrar todas las jornadas activas
+        if req.personas:
+            pids = [p.personas_id for p in req.personas]
+        else:
+            activos = await database.fetch_all("SELECT personas_id FROM jornadas WHERE fecha_fin IS NULL")
+            pids = [int(r["personas_id"]) for r in activos]
 
-        for per in req.personas:
-            # Buscar la jornada activa de esta persona
-            jornada_row = await database.fetch_one(
-                """SELECT id, grupo_jornada, personas_id, atributos
-                   FROM jornadas 
-                   WHERE personas_id = :pid AND fecha_fin IS NULL 
-                   LIMIT 1""",
-                values={"pid": per.personas_id}
-            )
-
-            if not jornada_row:
-                print(f"[TURNOS] Persona {per.personas_id} no tiene turno activo, omitiendo")
-                continue
-
-            # IMPORTANTE: Java usa grupo_jornada como identificadorJornada, NO jornada.id
-            # Java: per.getGrupoJornadaId() → campo grupo_jornada de la tabla jornadas
-            grupo_jornada = jornada_row["grupo_jornada"]
-            id_jornada = int(grupo_jornada) if grupo_jornada else per.grupo_jornada
-
-            print(f"[TURNOS] Persona {per.personas_id}: jornada.id={jornada_row['id']}, grupo_jornada={grupo_jornada} -> identificadorJornada={id_jornada}")
-
-            # Construir objeto de cierre (mismo formato que Java)
-            cierre_obj = {
-                "personas_id": per.personas_id,
-                "identificadorJornada": id_jornada,
-                "fecha_fin": fecha_fin,
-                "equipos_id": equipos_id,
-                "empresas_id": empresas_id,
-                "atributos": {
-                    "venta_total": 0,
-                },
-            }
-
-            # Solo el principal lleva totalizadoresFinales y ajustePeriodico
-            es_este_principal = (per.personas_id == principal_id) if principal_id else False
-            if es_este_principal and req.totalizadoresFinales:
-                cierre_obj["atributos"]["totalizadoresFinales"] = req.totalizadoresFinales
-                cierre_obj["ajustePeriodico"] = None
-
-            personas_cierre.append(cierre_obj)
-
-        if not personas_cierre:
+        if not pids:
             return {"exito": False, "mensaje": "No se encontraron turnos activos para cerrar"}
 
-        # Persona principal (primer turno que se inició)
-        persona_principal = personas_cierre[0] if personas_cierre else None
+        cerrados = []
+        grupo_cerrado = None
 
-        print(f"[TURNOS] Cerrando turno para {len(personas_cierre)} persona(s)")
+        async with database.transaction():
+            for pid in pids:
+                jornada_row = await database.fetch_one(
+                    """SELECT id, grupo_jornada, personas_id, atributos
+                       FROM jornadas
+                       WHERE personas_id = :pid AND fecha_fin IS NULL
+                       ORDER BY id DESC
+                       LIMIT 1""",
+                    values={"pid": pid},
+                )
+                if not jornada_row:
+                    continue
 
-        url = f"http://{LAZO_HOST}:8010/api/jornada/finalizar"
+                jornada_pk = int(jornada_row["id"])
+                grupo_j = int(jornada_row["grupo_jornada"]) if jornada_row["grupo_jornada"] else 0
+                grupo_cerrado = grupo_j or grupo_cerrado
 
-        # ─── Intento 1: POST con cierreEstacion ───
-        # Java TurnoMenuPanelController usa POST con {cierreEstacion:true}
-        # cuando WITH_JAVA_CONTROL != 'N' (turnos automáticos con controlador externo)
-        cierre_body = {
-            "cierreEstacion": True,
-            "promotorId": persona_principal["personas_id"] if persona_principal else 0,
-            "promotor": "",
-            "informar": 1,
+                # Calcular total vendido por este promotor en la jornada
+                tot_row = await database.fetch_one(
+                    """SELECT COALESCE(SUM(venta_total), 0) AS total
+                       FROM ct_movimientos
+                       WHERE jornadas_id = :jid AND responsables_id = :pid AND tipo IN ('017', '009')""",
+                    values={"jid": grupo_j, "pid": pid},
+                )
+                venta_total = float(tot_row["total"] or 0) if tot_row else 0.0
+
+                attrs = {}
+                raw_attrs = jornada_row["atributos"]
+                if isinstance(raw_attrs, dict):
+                    attrs = dict(raw_attrs)
+                elif isinstance(raw_attrs, str) and raw_attrs.strip():
+                    try:
+                        attrs = json.loads(raw_attrs)
+                    except Exception:
+                        attrs = {}
+
+                attrs["venta_total"] = venta_total
+                attrs["fecha_cierre"] = now.strftime("%Y-%m-%d %H:%M:%S")
+                if principal_id and pid == principal_id and req.totalizadoresFinales:
+                    attrs["totalizadoresFinales"] = req.totalizadoresFinales
+
+                await database.execute(
+                    """UPDATE jornadas
+                       SET fecha_fin = :fecha_fin,
+                           atributos = CAST(:atributos AS json)
+                       WHERE id = :id""",
+                    values={
+                        "fecha_fin": now,
+                        "atributos": json.dumps(attrs, default=str),
+                        "id": jornada_pk,
+                    },
+                )
+                cerrados.append({"jornada_id": jornada_pk, "grupo_jornada": grupo_j, "personas_id": pid, "venta_total": venta_total})
+
+        if not cerrados:
+            return {"exito": False, "mensaje": "No se encontraron turnos activos para cerrar"}
+
+        # Obtener nombres de los promotores cerrados para notificar en tiempo real
+        nombres_cerrados = []
+        total_cerrado = 0.0
+        for c in cerrados:
+            total_cerrado += float(c.get("venta_total") or 0)
+            p_row = await database.fetch_one(
+                "SELECT nombre FROM personas WHERE id = :pid LIMIT 1",
+                values={"pid": c["personas_id"]},
+            )
+            if p_row and p_row["nombre"]:
+                nombres_cerrados.append(str(p_row["nombre"]))
+
+        resumen_prom = ", ".join(nombres_cerrados) if nombres_cerrados else f"{len(cerrados)} promotor(es)"
+        await notification_hub.broadcast({
+            "type": "turno_cerrado",
+            "severity": "info",
+            "title": "Turno cerrado",
+            "message": f"{resumen_prom} • Total vendido: ${total_cerrado:,.0f}",
+            "grupo_jornada": grupo_cerrado,
+        })
+
+        print(f"[TURNOS] Cerrados {len(cerrados)} turno(s) OK en PostgreSQL (grupo={grupo_cerrado})")
+        return {
+            "exito": True,
+            "mensaje": f"Turno finalizado correctamente ({len(cerrados)} promotor(es))",
+            "data": {"cerrados": cerrados, "grupo_jornada": grupo_cerrado},
         }
 
-        print(f"[TURNOS] Intento 1: POST {url} con cierreEstacion=true")
-        print(f"[TURNOS] Body: {json.dumps(cierre_body, indent=2)}")
-
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(
-                url,
-                json=cierre_body,
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "Accept-Encoding": "identity",
-                },
-            )
-
-        print(f"[TURNOS] Intento 1 response status: {response.status_code}")
-
-        if response.status_code in (200, 201):
-            data = response.json()
-            print(f"[TURNOS] Finalizar response: {json.dumps(data, indent=2, default=str)[:500]}")
-            return {
-                "exito": True,
-                "mensaje": data.get("mensaje", "Turno finalizado correctamente"),
-                "data": data,
-            }
-
-        # ─── Intento 2: PUT con array (modo sin turnos automáticos) ───
-        print(f"[TURNOS] Intento 1 falló ({response.status_code}), probando PUT con array...")
-        print(f"[TURNOS] PUT {url}")
-        print(f"[TURNOS] Body: {json.dumps(personas_cierre, indent=2, default=str)[:1500]}")
-
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response2 = await client.put(
-                url,
-                json=personas_cierre,
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "Accept-Encoding": "identity",
-                },
-            )
-
-        print(f"[TURNOS] Intento 2 response status: {response2.status_code}")
-
-        if response2.status_code in (200, 201):
-            data = response2.json()
-            print(f"[TURNOS] Finalizar response: {json.dumps(data, indent=2, default=str)[:500]}")
-            return {
-                "exito": True,
-                "mensaje": data.get("mensaje", "Turno finalizado correctamente"),
-                "data": data,
-            }
-
-        # Ambos intentos fallaron
-        texto = response2.text
-        print(f"[TURNOS] Ambos intentos fallaron. Último error: {texto[:500]}")
-        return {"exito": False, "mensaje": f"Error del servidor: {texto[:200]}"}
-
-    except httpx.ConnectError:
-        msg = "No se pudo conectar a LazoExpress (8010)"
-        print(f"[TURNOS] {msg}")
-        return {"exito": False, "mensaje": msg}
     except Exception as e:
         import traceback
         traceback.print_exc()

@@ -304,3 +304,48 @@ async def restaurar_licencia(request: Request):
     """
     ip_origen = request.client.host if request.client else "desconocido"
     return await license_service.reset_license(database, database_registry, ip_origen)
+
+
+class ImpresoraIpRequest(BaseModel):
+    ip: str
+
+
+@router.get("/impresora")
+async def obtener_ip_impresora():
+    """Obtiene la IP de la impresora térmica desde parametros (codigo = 'impresora')."""
+    try:
+        row = await database.fetch_one(
+            "SELECT valor FROM parametros WHERE codigo = 'impresora' LIMIT 1"
+        )
+        ip = str(row["valor"]).strip() if row and row["valor"] else None
+        return {"success": True, "ip": ip}
+    except Exception as e:
+        print(f"[CONFIG] Error obteniendo IP impresora: {e}")
+        return {"success": False, "ip": None, "message": str(e)}
+
+
+@router.put("/impresora")
+async def guardar_ip_impresora(body: ImpresoraIpRequest):
+    """Actualiza la IP de la impresora térmica en parametros (codigo = 'impresora')."""
+    ip_clean = (body.ip or "").strip()
+    if not ip_clean:
+        raise HTTPException(status_code=400, detail="IP de impresora vacía")
+    try:
+        exists = await database.fetch_one(
+            "SELECT id FROM parametros WHERE codigo = 'impresora' LIMIT 1"
+        )
+        if exists:
+            await database.execute(
+                "UPDATE parametros SET valor = :ip WHERE codigo = 'impresora'",
+                {"ip": ip_clean},
+            )
+        else:
+            await database.execute(
+                "INSERT INTO parametros (codigo, valor) VALUES ('impresora', :ip)",
+                {"ip": ip_clean},
+            )
+        print(f"[CONFIG] IP de impresora actualizada a: {ip_clean}")
+        return {"success": True, "ip": ip_clean, "message": "IP de impresora guardada"}
+    except Exception as e:
+        print(f"[CONFIG] Error guardando IP impresora: {e}")
+        return {"success": False, "message": str(e)}

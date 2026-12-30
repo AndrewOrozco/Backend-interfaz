@@ -9,6 +9,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime
@@ -365,7 +366,7 @@ async def sale_finished(req: SaleFinishedRequest):
             """
             SELECT id, prefijo, consecutivo_actual
             FROM ct_consecutivos
-            WHERE estado = 'U' AND tipo_documento = '31'
+            WHERE estado = 'U' AND tipo_documento IN ('031', '31')
             ORDER BY id DESC
             LIMIT 1
             FOR UPDATE
@@ -452,6 +453,27 @@ async def sale_finished(req: SaleFinishedRequest):
         for k in ("DatosFactura", "cliente", "statusPump", "factura_electronica", "isAppTerpel"):
             if k in vc_attrs:
                 atributos[k] = vc_attrs[k]
+
+        # Garantizar objeto `cliente` estándar para ms-pos-print-ticket (evita error al imprimir)
+        if not isinstance(atributos.get("cliente"), dict):
+            fe_cli = atributos.get("factura_electronica") if isinstance(atributos.get("factura_electronica"), dict) else {}
+            doc_cli = str(fe_cli.get("numeroDocumento") or atributos.get("personas_identificacion") or "222222222222")
+            nom_cli = str(fe_cli.get("nombreRazonSocial") or atributos.get("personas_nombre") or "CONSUMIDOR FINAL")
+            atributos["cliente"] = {
+                "tipoDocumento": int(fe_cli.get("tipoDocumento") or 13),
+                "identificacion_cliente": int(fe_cli.get("identificacion_cliente") or 13),
+                "descripcionTipoDocumento": "Cédula de ciudadanía",
+                "numeroDocumento": doc_cli,
+                "documentoCliente": doc_cli,
+                "nombreComercial": nom_cli,
+                "nombreRazonSocial": nom_cli,
+                "identificadorTipoPersona": 1,
+                "regimenFiscal": 48,
+                "tipoResponsabilidad": "R-99-PN",
+                "correoElectronico": str(fe_cli.get("correoElectronico") or ""),
+                "direccion": str(fe_cli.get("direccion") or ""),
+                "telefono": str(fe_cli.get("telefono") or ""),
+            }
 
         status_pump_flag = True if es_consumo_propio else bool(atributos.get("statusPump", False))
 
@@ -596,15 +618,150 @@ async def sale_finished(req: SaleFinishedRequest):
     )
 
     logger.info(
-        "[INTERNAL_PUMPS] Venta guardada: movimiento_id=%s cara=%s monto=%s vol=%s",
+        "[INTERNAL_PUMPS] Venta guardada: movimiento_id=%s cara=%s monto=%s vol=%s ya_gestionada=%s",
         movimiento_id,
         req.cara,
         req.monto,
         volumen,
+        ya_gestionada,
     )
+
+    # 9. Si la venta YA fue totalmente gestionada en pista (y no es consumo propio ni orquestador),
+    # emitir FE en 7011 (CUFE + QR) e imprimir automáticamente en segundo plano.
+    es_orquestador = bool(
+        atributos.get("isAppTerpel", False)
+        or atributos.get("gopass_v2")
+        or medio_pago_id_final in (106, 20004)
+    )
+    if ya_gestionada and not es_consumo_propio and not es_orquestador:
+        asyncio.create_task(
+            _procesar_fe_e_impresion_automatica(
+                movimiento_id=movimiento_id,
+                cara=req.cara,
+                atributos=dict(atributos),
+            )
+        )
+
     return {
         "success": True,
         "movimiento_id": movimiento_id,
         "consecutivo": consecutivo_num,
         "prefijo": prefijo,
     }
+
+
+async def _debe_imprimir_automaticamente() -> bool:
+    """Consulta en parametros si IMPRIMIR_VENTA_FINALIZADA está habilitado (default True)."""
+    try:
+        row = await database.fetch_one(
+            """
+            SELECT valor FROM parametros
+            WHERE UPPER(codigo) IN ('IMPRIMIR_VENTA_FINALIZADA', 'IMPRESION_FACTURA_AUTOMATICA')
+            LIMIT 1
+            """
+        )
+        if row and row["valor"] is not None:
+            val = str(row["valor"]).strip().upper()
+            return val not in ("N", "NO", "FALSE", "0")
+    except Exception:
+        pass
+    return True
+
+
+async def _procesar_fe_e_impresion_automatica(
+    movimiento_id: int,
+    cara: int,
+    atributos: dict[str, Any],
+) -> None:
+    """
+    Flujo automático para ventas ya gestionadas al colgar la manguera:
+    1) Envía a 7011 para obtener CUFE y QR oficial.
+    2) Si la estación tiene impresión automática activa, dispara POST :8001/print-ticket/sales.
+    3) Actualiza estado de impresión y notifica a Flutter por WebSocket.
+    """
+    try:
+        from app.routers.ventas import _build_payload_fe_from_atributos
+        from app.url_global import get_host_from_db, ServiciosTerpel
+        from backend_fe_7011.fe_flow import enviar_a_7011_y_opcionalmente_imprimir
+        from backend_fe_7011.fe_7011_client import FE7011Client
+
+        imprimir_auto = await _debe_imprimir_automaticamente()
+        payload_fe = await _build_payload_fe_from_atributos(movimiento_id, atributos)
+        if not payload_fe:
+            logger.warning(
+                "[AUTO-FE] No se pudo construir payload FE para mov=%s", movimiento_id
+            )
+            return
+
+        host = await get_host_from_db(database)
+        base_url = ServiciosTerpel.url_base_7011(host)
+        fe_client = FE7011Client(base_url=base_url)
+
+        logger.info(
+            "[AUTO-FE] Emitiendo FE + impresión automática (imprimir=%s) mov=%s cara=%s",
+            imprimir_auto,
+            movimiento_id,
+            cara,
+        )
+        result = await asyncio.to_thread(
+            enviar_a_7011_y_opcionalmente_imprimir,
+            payload_fe,
+            imprimir_despues=imprimir_auto,
+            identificador_movimiento=movimiento_id,
+            tipo_reporte="FACTURA-ELECTRONICA",
+            fe_client=fe_client,
+        )
+
+        impresion_ok = bool(result.get("impresion_enviada", False))
+        error_7011 = result.get("error_7011")
+        print(
+            f"[AUTO-FE] Resultado mov={movimiento_id}: "
+            f"impresion_ok={impresion_ok}, error_7011={error_7011}, "
+            f"response_7011={result.get('response_7011')}"
+        )
+
+        if impresion_ok:
+            try:
+                await database.execute(
+                    """
+                    UPDATE ct_movimientos
+                    SET impreso = 'S', pendiente_impresion = false
+                    WHERE id = :mid
+                    """,
+                    {"mid": movimiento_id},
+                )
+            except Exception as upd_err:
+                logger.warning("[AUTO-FE] Error marcando impreso='S': %s", upd_err)
+
+        await notification_hub.broadcast(
+            {
+                "type": "fe_ok" if not error_7011 else "fe_warning",
+                "severity": "success" if not error_7011 else "warning",
+                "title": (
+                    f"Factura emitida e impresa • Cara {cara}"
+                    if (not error_7011 and impresion_ok)
+                    else (
+                        f"Factura emitida • Cara {cara}"
+                        if not error_7011
+                        else f"FE en cola de reintento • Cara {cara}"
+                    )
+                ),
+                "message": (
+                    f"Mov #{movimiento_id} con CUFE y QR enviado a impresora"
+                    if (not error_7011 and impresion_ok)
+                    else (
+                        f"Mov #{movimiento_id} emitida ante DIAN"
+                        if not error_7011
+                        else f"Mov #{movimiento_id}: {error_7011}"
+                    )
+                ),
+                "cara": cara,
+                "movimiento_id": movimiento_id,
+            }
+        )
+    except Exception as exc:
+        logger.exception(
+            "[AUTO-FE] Error en flujo automático FE/impresión mov=%s: %s",
+            movimiento_id,
+            exc,
+        )

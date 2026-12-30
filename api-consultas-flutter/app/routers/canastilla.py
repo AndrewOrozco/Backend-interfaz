@@ -7,6 +7,7 @@ Constantes Java:
   ESTADO_MOVIMIENTO_CAN = "009001"
   NEGOCIO_CAN = 3
 """
+import asyncio
 import json as json_lib
 import re
 from datetime import datetime
@@ -17,6 +18,7 @@ from pydantic import BaseModel
 from typing import Optional, List
 
 from app.database import database, database_registry
+from app.ws_notifications import notification_hub
 
 router = APIRouter()
 
@@ -326,9 +328,9 @@ async def procesar_venta(req: ProcesarVentaRequest):
         bodega_row = await database_registry.fetch_one(
             "SELECT * FROM bodegas b WHERE b.estado != 'I' AND b.finalidad = 'C' LIMIT 1"
         )
-        # Java: tipo_documento = facturacion_electronica ? '031' : '009'
-        # '031' = Factura Electrónica (prefijo ej: SETT), '009' = Factura POS (prefijo ej: POS)
-        tipo_doc_consecutivo = "031" if req.es_facturacion_electronica else "009"
+        # Java: tipo_documento = facturacion_electronica ? 31 : 9 (columna integer en registry.consecutivos)
+        # 31 = Factura Electrónica (prefijo ej: SETT), 9 = Factura POS (prefijo ej: POS)
+        tipo_doc_consecutivo = 31 if req.es_facturacion_electronica else 9
         print(f"[CANASTILLA] es_facturacion_electronica={req.es_facturacion_electronica}, tipo_documento={tipo_doc_consecutivo}")
 
         consecutivo_row = await database_registry.fetch_one(
@@ -340,6 +342,16 @@ async def procesar_venta(req: ProcesarVentaRequest):
                LIMIT 1""",
             {"tipo_doc": tipo_doc_consecutivo}
         )
+        # Si no hay consecutivo POS (9) en esta EDS, usar el consecutivo FE (31) activo
+        if not consecutivo_row and tipo_doc_consecutivo == 9:
+            consecutivo_row = await database_registry.fetch_one(
+                """SELECT * FROM consecutivos cs
+                   WHERE cs.tipo_documento = 31
+                     AND cs.estado IN ('U', 'A')
+                     AND cs.consecutivo_actual < cs.consecutivo_final
+                   ORDER BY CASE WHEN cs.estado = 'U' THEN 0 ELSE 1 END, cs.id
+                   LIMIT 1"""
+            )
 
         empresa_id = empresa_row["id"] if empresa_row else 1
         empresa_dict = dict(empresa_row) if empresa_row else {}
@@ -584,10 +596,21 @@ async def procesar_venta(req: ProcesarVentaRequest):
                 print(f"[CANASTILLA] Error incrementando consecutivo: {e_cons}")
 
         if codigo == 200 or movimiento_id:
+            if movimiento_id:
+                report_auto = "FACTURA-ELECTRONICA" if req.es_facturacion_electronica else "FACTURA"
+                asyncio.create_task(
+                    _procesar_impresion_automatica_tienda(
+                        movimiento_id=int(movimiento_id),
+                        es_fe=bool(req.es_facturacion_electronica),
+                        report_type=report_auto,
+                        cliente=req.factura_electronica if isinstance(req.factura_electronica, dict) else None,
+                    )
+                )
             return {
                 "exito": True,
                 "mensaje": resp_data.get("mensaje", "Venta procesada exitosamente"),
                 "movimiento_id": movimiento_id,
+                "impresion_automatica": True,
                 "data": resp_data,
             }
         else:
@@ -697,10 +720,8 @@ async def imprimir_canastilla(req: ImprimirCanastillaRequest):
         mov_dict = dict(mov) if mov else {}
         consecutivo_valor = _num(mov_dict.get("consecutivo", 0))
 
-        # ── 2. Consultar resolución / consecutivo (registry) ──
-        # Si report_type es FACTURA-ELECTRONICA → buscar consecutivo '031' (FE)
-        # Si no → buscar '009' (POS)
-        tipo_doc_print = "031" if report_type == "FACTURA-ELECTRONICA" else "009"
+        # ── 2. Consultar resolución / consecutivo (registry: columna integer 31 / 9) ──
+        tipo_doc_print = 31 if report_type == "FACTURA-ELECTRONICA" else 9
         cons_row = await database_registry.fetch_one(
             """SELECT id, prefijo, resolucion, consecutivo_inicial,
                       consecutivo_final, consecutivo_actual,
@@ -711,6 +732,16 @@ async def imprimir_canastilla(req: ImprimirCanastillaRequest):
                LIMIT 1""",
             {"tipo_doc": tipo_doc_print}
         )
+        if not cons_row and tipo_doc_print == 9:
+            cons_row = await database_registry.fetch_one(
+                """SELECT id, prefijo, resolucion, consecutivo_inicial,
+                          consecutivo_final, consecutivo_actual,
+                          fecha_inicio, fecha_fin, observaciones
+                   FROM consecutivos
+                   WHERE tipo_documento = 31 AND estado IN ('U', 'A')
+                   ORDER BY CASE WHEN estado = 'U' THEN 0 ELSE 1 END
+                   LIMIT 1"""
+            )
         cons = dict(cons_row) if cons_row else {}
         prefijo = cons.get("prefijo") or ""
 
@@ -806,23 +837,8 @@ async def imprimir_canastilla(req: ImprimirCanastillaRequest):
             },
         }
 
-        print(f"[CANASTILLA] Imprimiendo venta {req.movimiento_id} → {url}")
-        print(f"[CANASTILLA] report_type={report_type}, consecutivo={consecutivo_valor}, prefijo={prefijo}")
-
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            response = await client.post(
-                url,
-                json=payload,
-                headers={"Content-Type": "application/json"},
-            )
-
-        print(f"[CANASTILLA] Print response: {response.status_code} - {response.text[:300]}")
-
-        if 200 <= response.status_code < 300:
-            return {"exito": True, "mensaje": "Impresión enviada"}
-        else:
-            print(f"[CANASTILLA] /api/imprimir falló ({response.status_code}), intentando fallback...")
-            return await _imprimir_via_sales_flow(req)
+        # Enviar directo a /print-ticket/sales con el JSON completo real de PostgreSQL
+        return await _imprimir_via_sales_flow(req, resoluciones_data=resoluciones_data)
 
     except httpx.ConnectError:
         return {"exito": False, "mensaje": "Servicio de impresión no disponible (8001)"}
@@ -833,20 +849,50 @@ async def imprimir_canastilla(req: ImprimirCanastillaRequest):
         return {"exito": False, "mensaje": str(e)}
 
 
-async def _imprimir_via_sales_flow(req: ImprimirCanastillaRequest):
-    """Fallback: imprimir via /print-ticket/sales con body poblado para evitar validación."""
+async def _imprimir_via_sales_flow(req: ImprimirCanastillaRequest, resoluciones_data: dict | None = None):
+    """Imprimir Canastilla / Market via /print-ticket/sales con el JSON completo real
+    de fnc_obtener_info_venta_movimiento_mod(movimiento_id) + cliente/resoluciones."""
     try:
-        url = "http://localhost:8001/print-ticket/sales"
+        url = "http://127.0.0.1:8001/print-ticket/sales"
 
-        # Enviar body NO vacío para que el controller salte la validación de movimiento
-        # y cree el SaleDocument directamente desde el body
-        body_data = {
-            "identificadorMovimiento": req.movimiento_id,
-            "tipo_negocio": "CANASTILLA",
-            "database_source": "REGISTRO",
-        }
-        if req.cliente:
-            body_data["cliente"] = req.cliente
+        # 1. Obtener JSON completo real desde PostgreSQL (venta, detalle, pagos, cajero, totales)
+        body_data: dict = {}
+        try:
+            fnc_row = await database.fetch_one(
+                "SELECT fnc_obtener_info_venta_movimiento_mod(:mid) AS info",
+                {"mid": req.movimiento_id},
+            )
+            if fnc_row and fnc_row["info"]:
+                raw_info = fnc_row["info"]
+                body_data = json_lib.loads(raw_info) if isinstance(raw_info, str) else dict(raw_info)
+        except Exception as fnc_err:
+            print(f"[CANASTILLA] fnc_obtener_info_venta_movimiento_mod({req.movimiento_id}) falló: {fnc_err}")
+
+        if not body_data:
+            body_data = {
+                "identificadorMovimiento": req.movimiento_id,
+                "tipo_negocio": "CANASTILLA",
+                "database_source": "REGISTRO",
+            }
+        else:
+            body_data["identificadorMovimiento"] = req.movimiento_id
+            if resoluciones_data and not body_data.get("resoluciones"):
+                body_data["resoluciones"] = resoluciones_data
+
+        # 2. Enriquecer cliente si vino desde Flutter y no estaba en la BD
+        if req.cliente and isinstance(req.cliente, dict):
+            existing_cli = body_data.get("cliente")
+            if isinstance(existing_cli, dict):
+                body_data["cliente"] = {**existing_cli, **req.cliente}
+            else:
+                body_data["cliente"] = dict(req.cliente)
+            venta_obj = body_data.get("venta")
+            if isinstance(venta_obj, dict):
+                cli = body_data["cliente"]
+                if not venta_obj.get("tercero_nombre"):
+                    venta_obj["tercero_nombre"] = cli.get("nombreRazonSocial") or cli.get("nombreComercial") or "CONSUMIDOR FINAL"
+                if not venta_obj.get("tercero_nit"):
+                    venta_obj["tercero_nit"] = str(cli.get("numeroDocumento") or cli.get("documentoCliente") or "222222222222")
 
         payload = {
             "movement_id": req.movimiento_id,
@@ -857,8 +903,7 @@ async def _imprimir_via_sales_flow(req: ImprimirCanastillaRequest):
             "body": body_data,
         }
 
-        print(f"[CANASTILLA] Fallback /print-ticket/sales → {url}")
-        print(f"[CANASTILLA] Payload: {payload}")
+        print(f"[CANASTILLA] POST /print-ticket/sales → {url} (mov={req.movimiento_id}, total={body_data.get('venta', {}).get('venta_total')})")
 
         async with httpx.AsyncClient(timeout=20.0) as client:
             response = await client.post(
@@ -921,3 +966,82 @@ async def obtener_config_facturacion():
     except Exception as e:
         print(f"[CANASTILLA] Error consultando config facturación: {e}")
         return {"facturacion_pos": False, "is_default_fe": False}
+
+
+async def _procesar_impresion_automatica_tienda(
+    movimiento_id: int,
+    es_fe: bool,
+    report_type: str,
+    cliente: Optional[dict] = None,
+) -> None:
+    """
+    Flujo automático en segundo plano para ventas de Canastilla / Market:
+    1) Si es FE, envía el documento completo a 7011 (GuroSoft/DIAN).
+    2) Dispara impresión en :8001/print-ticket/sales con el JSON completo de PostgreSQL
+       y reintento escalonado para respetar la ventana de validación CUFE (40s).
+    3) Notifica a Flutter por WebSocket al completarse la impresión.
+    """
+    try:
+        if es_fe:
+            try:
+                from app.url_global import get_host_from_db, ServiciosTerpel
+                from backend_fe_7011.fe_7011_client import FE7011Client
+                from app.routers.ventas import _build_payload_fe_from_atributos
+
+                att_fe = {
+                    "statusPump": True,
+                    "factura_electronica": cliente or {
+                        "numeroDocumento": "222222222222",
+                        "tipoDocumento": 13,
+                        "nombreRazonSocial": "CONSUMIDOR FINAL",
+                        "nombreComercial": "CONSUMIDOR FINAL",
+                    },
+                }
+                payload_fe = await _build_payload_fe_from_atributos(movimiento_id, att_fe)
+                if payload_fe:
+                    host = await get_host_from_db(database)
+                    fe_client = FE7011Client(base_url=ServiciosTerpel.url_base_7011(host))
+                    resp_7011 = await asyncio.to_thread(
+                        fe_client.enviar_datos_movimiento_dian, payload_fe
+                    )
+                    print(f"[CANASTILLA-AUTO] Respuesta 7011 mov={movimiento_id}: {resp_7011}")
+            except Exception as fe_err:
+                print(f"[CANASTILLA-AUTO] Aviso enviando FE 7011 mov={movimiento_id}: {fe_err}")
+
+        esperas = [3.0, 5.0, 7.0, 8.0, 9.0, 10.0] if es_fe else [0.8, 2.0]
+        req_print = ImprimirCanastillaRequest(
+            movimiento_id=movimiento_id,
+            report_type=report_type,
+            cliente=cliente,
+        )
+
+        impreso_ok = False
+        for idx, espera in enumerate(esperas, start=1):
+            await asyncio.sleep(espera)
+            res = await imprimir_canastilla(req_print)
+            if res.get("exito"):
+                impreso_ok = True
+                print(f"[CANASTILLA-AUTO] Impresión OK mov={movimiento_id} en intento {idx}/{len(esperas)}")
+                break
+            print(f"[CANASTILLA-AUTO] Esperando CUFE/impresión mov={movimiento_id} (intento {idx}/{len(esperas)}): {res.get('mensaje')}")
+
+        if impreso_ok:
+            try:
+                await database.execute(
+                    "UPDATE ct_movimientos SET impreso = 'S', pendiente_impresion = false WHERE id = :mid",
+                    {"mid": movimiento_id},
+                )
+            except Exception:
+                pass
+
+            await notification_hub.broadcast(
+                {
+                    "type": "fe_ok",
+                    "severity": "success",
+                    "title": "Factura de tienda impresa",
+                    "message": f"Mov #{movimiento_id} enviado a impresora automáticamente",
+                    "movimiento_id": movimiento_id,
+                }
+            )
+    except Exception as exc:
+        print(f"[CANASTILLA-AUTO] Error en impresión automática mov={movimiento_id}: {exc}")
