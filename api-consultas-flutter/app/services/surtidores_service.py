@@ -177,6 +177,12 @@ class SurtidoresService:
         try:
             import uuid
             
+            # Cancelar cualquier autorización pendiente anterior en la misma cara para evitar que se apilen
+            await database.execute(
+                "UPDATE transacciones SET estado = 'C' WHERE cara = :cara AND estado = 'A'",
+                {"cara": cara},
+            )
+
             # Obtener el grado de la manguera
             query_grado = "SELECT grado FROM surtidores_detalles WHERE manguera = :manguera LIMIT 1"
             row_grado = await database.fetch_one(query=query_grado, values={"manguera": manguera})

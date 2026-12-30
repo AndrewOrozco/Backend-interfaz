@@ -138,9 +138,9 @@ async def _buscar_movimiento_por_cara(cara: int) -> dict | None:
         row = await database.fetch_one(query, {"cara_text": str(cara)})
         if row:
             d = dict(row)
+            cm_atributos = parse_atributos(d.get('atributos'))
             # Si ventas_curso no tenía fila, intentar leer statusPump de ct_movimientos.atributos
-            if not status_pump and d.get('atributos'):
-                cm_atributos = parse_atributos(d['atributos'])
+            if not status_pump and cm_atributos:
                 if cm_atributos.get('statusPump'):
                     status_pump = True
                     print("[API] statusPump=True (fallback: ct_movimientos.atributos)")
@@ -152,6 +152,17 @@ async def _buscar_movimiento_por_cara(cara: int) -> dict | None:
                     elif isinstance(fe_val, str) and fe_val.upper() in ('SI', 'YES', 'TRUE'):
                         status_pump = True
                         print(f"[API] statusPump=True (fallback: factura_electronica={fe_val} en ct_movimientos)")
+            voucher_val = str(cm_atributos.get('voucher') or cm_atributos.get('codigo_predeterminado') or '').strip()
+            if not voucher_val:
+                try:
+                    mp_row = await database.fetch_one(
+                        "SELECT numero_comprobante FROM ct_movimientos_medios_pagos WHERE ct_movimientos_id = :mid AND COALESCE(numero_comprobante, '') <> '' ORDER BY id DESC LIMIT 1",
+                        {"mid": d['id']},
+                    )
+                    if mp_row and mp_row["numero_comprobante"]:
+                        voucher_val = str(mp_row["numero_comprobante"]).strip()
+                except Exception:
+                    pass
             print(f"[API] Estrategia 1 OK: movimiento_id={d['id']}, status_pump={status_pump}")
             return {
                 "source": "ct_movimientos_atributos_json",
@@ -159,6 +170,7 @@ async def _buscar_movimiento_por_cara(cara: int) -> dict | None:
                 "monto": float(d.get('venta_total') or 0),
                 "estado": d.get('estado'),
                 "status_pump": status_pump,
+                "voucher": voucher_val or None,
             }
         else:
             print(f"[API] Estrategia 1: No se encontró movimiento hoy para cara {cara}")

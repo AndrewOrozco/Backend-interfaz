@@ -388,7 +388,7 @@ async def sale_finished(req: SaleFinishedRequest):
         # 2b. Verificar si existía una autorización especial activa (Predeterminado=1 / Consumo Propio=3)
         tx_row = await database.fetch_one(
             """
-            SELECT id, monto_maximo, cantidad_maxima, promotor_id, trama
+            SELECT id, codigo, monto_maximo, cantidad_maxima, promotor_id, trama
             FROM transacciones
             WHERE cara = :cara AND estado = 'A'
             ORDER BY id DESC
@@ -400,6 +400,7 @@ async def sale_finished(req: SaleFinishedRequest):
         tipo_venta_final = -1
         tx_placa = ""
         tx_obs = ""
+        voucher_final = ""
         if tx_row:
             tx_trama = _parse_json(tx_row["trama"])
             tipo_venta_final = int(tx_trama.get("tipoVenta") or -1)
@@ -407,10 +408,13 @@ async def sale_finished(req: SaleFinishedRequest):
             tx_obs = str(tx_trama.get("observacion") or "")
             if tipo_venta_final == 3:
                 es_consumo_propio = True
-            # Marcar autorización especial como procesada para no afectar la siguiente venta
+            elif tipo_venta_final == 1:
+                # Predeterminado: guarda el UUID de `transacciones.codigo` como voucher (numero_comprobante)
+                voucher_final = str(tx_row["codigo"] or "").upper()
+            # Marcar TODAS las autorizaciones activas de esa cara como procesadas para no afectar la siguiente venta
             await database.execute(
-                "UPDATE transacciones SET estado = 'P' WHERE id = :id",
-                {"id": int(tx_row["id"])},
+                "UPDATE transacciones SET estado = 'P' WHERE cara = :cara AND estado = 'A'",
+                {"cara": req.cara},
             )
 
         # En Consumo Propio: valor contable = $0 y medio de pago fijo CONSUMO PROPIO (20001), no editable
@@ -441,6 +445,9 @@ async def sale_finished(req: SaleFinishedRequest):
             atributos["valor_referencia_surtidor"] = float(req.monto)
             if tx_obs:
                 atributos["observacion"] = tx_obs
+        elif voucher_final:
+            atributos["voucher"] = voucher_final
+            atributos["codigo_predeterminado"] = voucher_final
         # Preservar DatosFactura / statusPump / cliente si Flutter ya los guardó en ventas_curso
         for k in ("DatosFactura", "cliente", "statusPump", "factura_electronica", "isAppTerpel"):
             if k in vc_attrs:
@@ -511,7 +518,7 @@ async def sale_finished(req: SaleFinishedRequest):
             },
         )
 
-        # 6. Insertar medio de pago (20001 = CONSUMO PROPIO en $0 si es consumo propio; 1 = EFECTIVO si es normal)
+        # 6. Insertar medio de pago (20001 = CONSUMO PROPIO en $0 si es consumo propio; 1 = EFECTIVO si es normal/predeterminado)
         await database.execute(
             """
             INSERT INTO ct_movimientos_medios_pagos (
@@ -521,13 +528,14 @@ async def sale_finished(req: SaleFinishedRequest):
             ) VALUES (
                 :medio_pago_id, :movimientos_id,
                 :valor_total, 0, :valor_total,
-                '', 'S', 0
+                :voucher, 'S', 0
             )
             """,
             {
                 "medio_pago_id": medio_pago_id_final,
                 "movimientos_id": movimiento_id,
                 "valor_total": venta_total_final,
+                "voucher": voucher_final,
             },
         )
 
