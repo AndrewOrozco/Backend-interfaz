@@ -5,6 +5,7 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime
 
 from app.database import database, database_registry
+from app.ws_notifications import notification_hub
 
 class SurtidoresService:
     @staticmethod
@@ -45,6 +46,15 @@ class SurtidoresService:
             if raw_salto == 'S' or raw_salto == '1' or raw_salto is True:
                 tiene_salto = True
 
+            motivo_raw = (row["motivo_bloqueo"] or "").strip()
+            esta_bloqueada = is_bloqueado or tiene_salto
+            if tiene_salto:
+                motivo_visible = motivo_raw or "Salto de lectura pendiente"
+            elif is_bloqueado:
+                motivo_visible = motivo_raw or "Bloqueo manual / operativo"
+            else:
+                motivo_visible = ""
+
             resultados.append({
                 "configuracion_id": row["configuracion_id"],
                 "surtidor": int(row["surtidor"]) if row["surtidor"] is not None else 0,
@@ -52,7 +62,8 @@ class SurtidoresService:
                 "manguera": int(row["manguera"]) if row["manguera"] is not None else 0,
                 "grado": int(row["grado"]) if row["grado"] is not None else 0,
                 "bloqueo": is_bloqueado,
-                "motivo_bloqueo": row["motivo_bloqueo"] or "",
+                "esta_bloqueada": esta_bloqueada,
+                "motivo_bloqueo": motivo_visible,
                 "salto_lectura": tiene_salto,
                 "producto_id": int(row["producto_id"]) if row["producto_id"] is not None else 0,
                 "producto": row["producto"] or "",
@@ -105,25 +116,39 @@ class SurtidoresService:
     @staticmethod
     async def arreglar_salto_lectura(configuracion_id: int) -> bool:
         """
-        Envía comando al Core Gilbarco para corregir el salto de lectura.
+        Corrige el salto de lectura: intenta notificar al Core Gilbarco si está activo
+        y limpia directamente salto_lectura/bloqueo en PostgreSQL (compatible con lazo-express-go).
         """
         try:
             core_url = os.getenv("GILBARCO_CORE_URL", "http://127.0.0.1:8000/api")
             payload = {
                 "tipo": 3,
                 "subtipo": 1,
-                "paquete": {
-                    "configuracionId": configuracion_id
-                }
+                "paquete": {"configuracionId": configuracion_id},
             }
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.post(core_url, json=payload)
-                if response.status_code == 200:
-                    data = response.json()
-                    # El core responde: {"success":true,"mensaje":"SALTO DE LECTURA CORREGIDO"}
-                    if data.get("success"):
-                        return True
-            return False
+            try:
+                async with httpx.AsyncClient(timeout=2.0) as client:
+                    await client.post(core_url, json=payload)
+            except Exception:
+                pass
+
+            await database.execute(
+                """
+                UPDATE surtidores_detalles
+                SET salto_lectura = NULL, bloqueo = NULL, motivo_bloqueo = NULL
+                WHERE id = :cid
+                """,
+                {"cid": configuracion_id},
+            )
+            await notification_hub.broadcast(
+                {
+                    "type": "pumps_lock_changed",
+                    "severity": "success",
+                    "title": "Salto de lectura corregido",
+                    "message": f"Manguera #{configuracion_id} habilitada para despacho",
+                }
+            )
+            return True
         except Exception as e:
             print(f"[SURTIDORES] Error en arreglar salto de lectura: {e}")
             return False
@@ -132,19 +157,14 @@ class SurtidoresService:
     async def actualizar_bloqueos(bloqueos: List[Dict[str, Any]]) -> bool:
         """
         Actualiza el estado de bloqueo de una o múltiples mangueras.
-        Reemplaza a SurtidorDao.bloqueosSurtidor(TreeMap<Integer, Boolean> bloqueos)
-        
-        formato esperado:
-        [
-            {"manguera": 1, "bloqueo": True, "motivo": "Falla mecánica"},
-            {"manguera": 2, "bloqueo": False, "motivo": ""}
-        ]
+        Al desbloquear limpia tanto `bloqueo` como `salto_lectura` y `motivo_bloqueo`,
+        y notifica en tiempo real a Flutter para actualizar alertas en Home.
         """
         try:
             for item in bloqueos:
                 manguera = item.get("manguera")
                 is_bloqueado = item.get("bloqueo", False)
-                motivo = item.get("motivo", "")
+                motivo = (item.get("motivo") or "").strip() or "Bloqueo manual desde POS"
                 
                 if manguera is None:
                     continue
@@ -153,11 +173,19 @@ class SurtidoresService:
                     query = "UPDATE surtidores_detalles SET bloqueo = 'S', motivo_bloqueo = :motivo WHERE manguera = :manguera"
                     values = {"motivo": motivo, "manguera": manguera}
                 else:
-                    query = "UPDATE surtidores_detalles SET bloqueo = NULL, motivo_bloqueo = NULL WHERE manguera = :manguera"
+                    query = "UPDATE surtidores_detalles SET bloqueo = NULL, motivo_bloqueo = NULL, salto_lectura = NULL WHERE manguera = :manguera"
                     values = {"manguera": manguera}
                 
                 await database.execute(query=query, values=values)
 
+            await notification_hub.broadcast(
+                {
+                    "type": "pumps_lock_changed",
+                    "severity": "info",
+                    "title": "Estado de surtidores actualizado",
+                    "message": "Se actualizaron los bloqueos de mangueras",
+                }
+            )
             return True
         except Exception as e:
             print(f"[SURTIDORES] Error en actualizar bloqueos: {e}")

@@ -952,19 +952,25 @@ async def actualizar_medios_pago(request: ActualizarMediosPagoRequest):
     try:
         import json
 
-        # Guard: las ventas de CONSUMO PROPIO tienen medio de pago fijo ($0) y NO se pueden editar
+        # Guard: CONSUMO PROPIO o DATÁFONO APROBADO tienen medio de pago fijo y NO se pueden editar
         mov_check = await database.fetch_one(
             "SELECT atributos FROM ct_movimientos WHERE id = :mov_id LIMIT 1",
             {"mov_id": request.movimiento_id},
         )
         if mov_check:
             mov_attrs = parse_atributos(mov_check["atributos"])
-            if mov_attrs.get("es_consumo_propio") is True or mov_attrs.get("tipoVenta") == 3 or mov_attrs.get("medio_pago_editable") is False:
+            es_cp = mov_attrs.get("es_consumo_propio") is True or mov_attrs.get("tipoVenta") == 3
+            es_tef_ok = mov_attrs.get("datafono_aprobado") is True
+            if es_cp or es_tef_ok or mov_attrs.get("medio_pago_editable") is False:
                 return {
                     "success": False,
                     "completado": False,
                     "movimiento_id": request.movimiento_id,
-                    "message": "El medio de pago de un CONSUMO PROPIO no se puede modificar",
+                    "message": (
+                        "El medio de pago de una venta con Datáfono aprobado no se puede modificar"
+                        if es_tef_ok
+                        else "El medio de pago de un CONSUMO PROPIO no se puede modificar"
+                    ),
                 }
         
         # Construir el JSON con EXACTAMENTE la misma estructura que Java
@@ -1025,6 +1031,54 @@ async def actualizar_medios_pago(request: ActualizarMediosPagoRequest):
             print(f"[API] ⚠ fnc_actualizar_medios_de_pagos retornó False para movimiento {request.movimiento_id}")
             print(f"[API] ⚠ JSON enviado: {json_str}")
         else:
+            # ── Si la venta tenía FE retenida esperando DATÁFONO y se cambió a otro medio ──
+            try:
+                es_nuevo_datafono = any(
+                    m.ct_medios_pagos_id == 155 or "DATAFONO" in (m.descripcion or "").upper()
+                    for m in request.medios_pagos
+                )
+                if mov_check and not es_nuevo_datafono:
+                    mov_attrs_post = parse_atributos(mov_check["atributos"])
+                    tenia_datafono_pendiente = bool(
+                        mov_attrs_post.get("datafono")
+                        or (
+                            isinstance(mov_attrs_post.get("DatosFactura"), dict)
+                            and int(mov_attrs_post["DatosFactura"].get("medio_pago") or 0) == 155
+                        )
+                    )
+                    if tenia_datafono_pendiente and request.medios_pagos:
+                        primer_medio = request.medios_pagos[0]
+                        mov_attrs_post["datafono"] = False
+                        datos_fac = mov_attrs_post.get("DatosFactura")
+                        if not isinstance(datos_fac, dict):
+                            datos_fac = {}
+                        datos_fac["medio_pago"] = primer_medio.ct_medios_pagos_id
+                        datos_fac["medio_pago_descripcion"] = primer_medio.descripcion or ""
+                        mov_attrs_post["DatosFactura"] = datos_fac
+
+                        await database.execute(
+                            "UPDATE ct_movimientos SET atributos = CAST(:att AS json) WHERE id = :mid",
+                            {
+                                "att": json.dumps(mov_attrs_post, ensure_ascii=False),
+                                "mid": request.movimiento_id,
+                            },
+                        )
+
+                        # Si ya tenía datos de factura electrónica guardados, emitir FE e imprimir ahora
+                        tiene_datos_fe = bool(
+                            mov_attrs_post.get("statusPump")
+                            or mov_attrs_post.get("factura_electronica")
+                        )
+                        if tiene_datos_fe:
+                            from app.services.tef_status_listener import disparar_fe_post_datafono
+
+                            await disparar_fe_post_datafono(
+                                movimiento_id=request.movimiento_id,
+                                cara=int(mov_attrs_post.get("cara") or 0),
+                            )
+            except Exception as fe_post_err:
+                print(f"[API] Error liberando FE tras cambio de medio post-datáfono: {fe_post_err}")
+
             # ── Finalizar proceso GoPass si existe ──
             # Cuando GoPass es rechazado, tbl_transaccion_proceso queda con
             # id_integracion=2, id_estado_proceso=1 (EN_ESPERA).
@@ -1162,10 +1216,15 @@ async def guardar_medio_ventas_curso(request: GuardarMedioVentaCursoRequest):
             datos_factura = {}
         
         datos_factura['medio_pago'] = request.medio_pago_id
+        datos_factura['medio_pago_descripcion'] = request.medio_pago_descripcion or ""
         datos_factura['numero_comprobante'] = request.numero_comprobante or ""
         datos_factura['placa'] = request.placa or ""
         datos_factura['odometro'] = request.odometro or ""
         atributos['DatosFactura'] = datos_factura
+
+        # 3b. Si es DATÁFONO, marcar atributos['datafono'] = True para diferir emisión FE hasta aprobación TEF
+        if request.medio_pago_id == 155 or "DATAFONO" in (request.medio_pago_descripcion or "").upper():
+            atributos['datafono'] = True
         
         # 4. Si es GOPASS, agregar gopass_v2 con la placa
         if request.es_gopass and request.placa:
@@ -1435,9 +1494,9 @@ async def guardar_datos_factura_ventas_curso(request: GuardarDatosFacturaVentasC
                     "idIntegracion": None,
                 }
 
-                # Java usa puerto 10462 (proxy local lazo.loyalty), NO 8010
-                # LoyaltiesEndpoints.CONSULTARCLIENTE = "http://127.0.0.1:10462/lazo.loyalty/customer/validate/"
-                url_validar = "http://127.0.0.1:10462/lazo.loyalty/customer/validate/"
+                # URL configurable desde .env (LOYALTY_SERVICE_URL)
+                from app.config import settings
+                url_validar = f"{settings.LOYALTY_SERVICE_URL.rstrip('/')}/lazo.loyalty/customer/validate/"
                 print(f"[API] Fidelización automática: validando {request.identificacion_cliente}")
                 print(f"[API] GET {url_validar}")
 

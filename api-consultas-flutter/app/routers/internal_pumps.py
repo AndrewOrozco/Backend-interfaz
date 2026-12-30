@@ -131,6 +131,61 @@ async def _get_hose_info(cara: int, manguera: int) -> dict[str, Any]:
 # Estado en memoria de tags RFID escaneados (para modos GLOBAL=2 y POR CARA=3)
 _TAG_GLOBAL_PROMOTOR: int = 0
 _TAG_CARA_PROMOTORES: dict[int, int] = {}
+_LAST_BLOCK_NOTIF: dict[int, float] = {}
+
+
+async def _notificar_bloqueo_cara(cara: int, codigo: str, titulo: str, detalle: str) -> None:
+    """Emite alerta en tiempo real a Flutter (con anti-spam de 4s por cara) cuando un despacho es bloqueado."""
+    import time as _time
+    ahora = _time.monotonic()
+    if ahora - _LAST_BLOCK_NOTIF.get(cara, 0.0) < 4.0:
+        return
+    _LAST_BLOCK_NOTIF[cara] = ahora
+    try:
+        await notification_hub.broadcast(
+            {
+                "type": "pump_blocked",
+                "severity": "error",
+                "title": titulo,
+                "message": detalle,
+                "cara": cara,
+                "motivo_codigo": codigo,
+                "motivo_detalle": detalle,
+            }
+        )
+    except Exception:
+        pass
+
+
+async def _verificar_turno_vencido(shift: dict[str, Any]) -> Optional[str]:
+    """
+    Si existe parámetro de duración máxima de turno (HORAS_MAX_TURNO / TIEMPO_MAXIMO_TURNO),
+    verifica si la jornada activa excedió el límite sin cerrarse.
+    """
+    try:
+        param = await database.fetch_one(
+            """
+            SELECT valor FROM parametros
+            WHERE UPPER(codigo) IN ('HORAS_MAX_TURNO', 'TIEMPO_MAXIMO_TURNO', 'HORAS_BLOQUEO_TURNO')
+            LIMIT 1
+            """
+        )
+        if not param or not param["valor"]:
+            return None
+        max_horas = float(str(param["valor"]).strip())
+        if max_horas <= 0:
+            return None
+        fecha_ini = shift.get("fecha_inicial")
+        if fecha_ini is None:
+            return None
+        if isinstance(fecha_ini, str):
+            fecha_ini = datetime.fromisoformat(fecha_ini)
+        horas_abierto = (datetime.now() - fecha_ini.replace(tzinfo=None)).total_seconds() / 3600.0
+        if horas_abierto >= max_horas:
+            return f"Turno sin cerrar ({horas_abierto:.1f} h > límite {max_horas:.0f} h). Cierre e inicie turno."
+    except Exception:
+        pass
+    return None
 
 
 class RegisterTagRequest(BaseModel):
@@ -160,16 +215,53 @@ async def authorize_check(req: AuthorizeCheckRequest):
     """
     hose = await _get_hose_info(req.numeroCara, req.numeroManguera)
     if not hose:
+        await _notificar_bloqueo_cara(
+            req.numeroCara,
+            "CARA_NO_CONFIGURADA",
+            f"Cara {req.numeroCara} no configurada",
+            "Verifique la configuración de mangueras del surtidor",
+        )
         return {"autorizar": False, "motivo": "CARA_NO_CONFIGURADA"}
 
-    if hose.get("bloqueo") in ("S", "1", True):
-        return {"autorizar": False, "motivo": f"MANGUERA_BLOQUEADA: {hose.get('motivo_bloqueo') or ''}"}
     if hose.get("salto_lectura") in ("S", "1", True):
-        return {"autorizar": False, "motivo": "SALTO_DE_LECTURA_PENDIENTE"}
+        motivo_salto = (hose.get("motivo_bloqueo") or "").strip() or "Salto de lectura pendiente por corregir"
+        await _notificar_bloqueo_cara(
+            req.numeroCara,
+            "SALTO_DE_LECTURA_PENDIENTE",
+            f"Surtidor bloqueado • Cara {req.numeroCara}",
+            motivo_salto,
+        )
+        return {"autorizar": False, "motivo": f"SALTO_DE_LECTURA_PENDIENTE: {motivo_salto}"}
+
+    if hose.get("bloqueo") in ("S", "1", True):
+        motivo_bloq = (hose.get("motivo_bloqueo") or "").strip() or "Manguera bloqueada manualmente"
+        await _notificar_bloqueo_cara(
+            req.numeroCara,
+            "MANGUERA_BLOQUEADA",
+            f"Surtidor bloqueado • Cara {req.numeroCara}",
+            motivo_bloq,
+        )
+        return {"autorizar": False, "motivo": f"MANGUERA_BLOQUEADA: {motivo_bloq}"}
 
     shift = await _get_active_shift()
     if not shift:
+        await _notificar_bloqueo_cara(
+            req.numeroCara,
+            "SIN_TURNO_ACTIVO",
+            f"Sin turno activo • Cara {req.numeroCara}",
+            "Debe iniciar un turno para autorizar el despacho",
+        )
         return {"autorizar": False, "motivo": "SIN_TURNO_ACTIVO"}
+
+    motivo_turno_vencido = await _verificar_turno_vencido(shift)
+    if motivo_turno_vencido:
+        await _notificar_bloqueo_cara(
+            req.numeroCara,
+            "TURNO_VENCIDO_SIN_CERRAR",
+            f"Surtidor bloqueado • Cara {req.numeroCara}",
+            motivo_turno_vencido,
+        )
+        return {"autorizar": False, "motivo": f"TURNO_VENCIDO_SIN_CERRAR: {motivo_turno_vencido}"}
 
     # 0. Si hay una autorización especial activa en `transacciones` para esta cara
     # (1=Predeterminado, 2=Calibración, 3=Consumo Propio), aplicar su límite máximo (MONTO o VOLUMEN)
@@ -449,8 +541,8 @@ async def sale_finished(req: SaleFinishedRequest):
         elif voucher_final:
             atributos["voucher"] = voucher_final
             atributos["codigo_predeterminado"] = voucher_final
-        # Preservar DatosFactura / statusPump / cliente si Flutter ya los guardó en ventas_curso
-        for k in ("DatosFactura", "cliente", "statusPump", "factura_electronica", "isAppTerpel"):
+        # Preservar DatosFactura / statusPump / cliente / flags especiales si Flutter ya los guardó en ventas_curso
+        for k in ("DatosFactura", "cliente", "statusPump", "factura_electronica", "isAppTerpel", "gopass_v2", "datafono"):
             if k in vc_attrs:
                 atributos[k] = vc_attrs[k]
 
@@ -562,13 +654,32 @@ async def sale_finished(req: SaleFinishedRequest):
         )
 
         # 6b. Registrar en ct_movimientos_cliente:
-        # sincronizado = 2 (resuelta) si ya fue gestionada en pista y NO está en contingencia,
-        # sincronizado = 3 (pendiente FE/cliente) si aún falta asignar datos o está en contingencia.
+        # sincronizado = 2 (resuelta) si ya fue gestionada en pista y NO está en contingencia ni esperando DATÁFONO,
+        # sincronizado = 3 (pendiente FE/cliente/datáfono) si aún falta asignar datos o confirmar cobro.
         fe_data = atributos.get("DatosFactura") or atributos.get("factura_electronica") or {}
         if not isinstance(fe_data, dict):
             fe_data = {}
+        medio_desc_upper = str(
+            fe_data.get("medio_pago_descripcion")
+            or atributos.get("medio_pago_descripcion")
+            or ""
+        ).upper()
+        try:
+            medio_fe_id = int(fe_data.get("medio_pago") or 0)
+        except Exception:
+            medio_fe_id = 0
+        es_datafono_pendiente = bool(
+            atributos.get("datafono")
+            or medio_pago_id_final == 155
+            or medio_fe_id == 155
+            or "DATAFONO" in medio_desc_upper
+        )
         en_contingencia = bool(fe_data.get("pendiente_reconsulta_cliente", False))
-        ya_gestionada = bool(status_pump_flag or atributos.get("DatosFactura")) and not en_contingencia
+        ya_gestionada = (
+            bool(status_pump_flag or atributos.get("DatosFactura"))
+            and not en_contingencia
+            and not es_datafono_pendiente
+        )
         sincronizado_cliente = 2 if ya_gestionada else 3
 
         await database.execute(
@@ -626,14 +737,22 @@ async def sale_finished(req: SaleFinishedRequest):
         ya_gestionada,
     )
 
-    # 9. Si la venta YA fue totalmente gestionada en pista (y no es consumo propio ni orquestador),
+    # 9. Si la venta YA fue totalmente gestionada en pista (y no es consumo propio, orquestador ni DATÁFONO),
     # emitir FE en 7011 (CUFE + QR) e imprimir automáticamente en segundo plano.
+    # Si el medio de pago es DATÁFONO (155), se retiene el envío de FE hasta que el datáfono apruebe el cobro.
     es_orquestador = bool(
         atributos.get("isAppTerpel", False)
         or atributos.get("gopass_v2")
         or medio_pago_id_final in (106, 20004)
     )
-    if ya_gestionada and not es_consumo_propio and not es_orquestador:
+
+    if es_datafono_pendiente:
+        logger.info(
+            "[AUTO-FE] Mov=%s diferido: esperando confirmación de pago en DATÁFONO (cara=%s)",
+            movimiento_id,
+            req.cara,
+        )
+    elif ya_gestionada and not es_consumo_propio and not es_orquestador:
         asyncio.create_task(
             _procesar_fe_e_impresion_automatica(
                 movimiento_id=movimiento_id,

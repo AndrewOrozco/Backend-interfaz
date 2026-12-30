@@ -34,7 +34,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from app.database import database, database_registry
-from app.routers import ventas, surtidores, canastilla, market, configuracion, rumbo, turnos, fidelizacion, gopass, placa, autorizacion, anulaciones, venta_manual, internal_pumps
+from app.routers import ventas, surtidores, canastilla, market, configuracion, rumbo, turnos, fidelizacion, gopass, placa, autorizacion, anulaciones, venta_manual, internal_pumps, datafono
+from app.services.tef_status_listener import tef_status_listener_loop
 from app.ws_notifications import router as ws_router
 from backend_fe_7011.routers import fe_7011_router
 from backend_fe_7011.fe_retry import worker_loop as fe_retry_worker_loop
@@ -47,16 +48,20 @@ async def lifespan(app: FastAPI):
     print("✅ Conectado a PostgreSQL (core)")
     await database_registry.connect()
     print("✅ Conectado a PostgreSQL (registry)")
-    # Iniciar worker de reintentos FE en background
+    # Iniciar worker de reintentos FE y listener WS de Datáfono TEF (:8091)
     retry_task = asyncio.create_task(fe_retry_worker_loop())
     print("✅ Worker reintentos FE iniciado")
+    tef_ws_task = asyncio.create_task(tef_status_listener_loop())
+    print("✅ Listener WebSocket TEF (:8091) iniciado")
     yield
-    # Shutdown: cancelar worker y desconectar
+    # Shutdown: cancelar workers y desconectar
     retry_task.cancel()
-    try:
-        await retry_task
-    except asyncio.CancelledError:
-        pass
+    tef_ws_task.cancel()
+    for t in (retry_task, tef_ws_task):
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
     await database.disconnect()
     await database_registry.disconnect()
     print("❌ Desconectado de PostgreSQL")
@@ -93,6 +98,7 @@ app.include_router(autorizacion.router, prefix="/auth", tags=["Autorización"])
 app.include_router(anulaciones.router, prefix="/anulaciones", tags=["Anulaciones"])
 app.include_router(venta_manual.router, prefix="/venta_manual", tags=["Venta Manual"])
 app.include_router(internal_pumps.router, prefix="/internal/pumps", tags=["Internal Pumps (Go)"])
+app.include_router(datafono.router, prefix="/datafono", tags=["Datáfono TEF"])
 app.include_router(fe_7011_router)
 app.include_router(ws_router)
 

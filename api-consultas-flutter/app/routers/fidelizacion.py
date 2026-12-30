@@ -93,9 +93,9 @@ async def validar_cliente(req: ValidarClienteRequest):
             "idIntegracion": None,
         }
 
-        # Java usa puerto 10462 (proxy local lazo.loyalty), NO 8010
-        # LoyaltiesEndpoints.CONSULTARCLIENTE = "http://127.0.0.1:10462/lazo.loyalty/customer/validate/"
-        url = "http://127.0.0.1:10462/lazo.loyalty/customer/validate/"
+        # URL configurable desde .env (LOYALTY_SERVICE_URL)
+        from app.config import settings
+        url = f"{settings.LOYALTY_SERVICE_URL.rstrip('/')}/lazo.loyalty/customer/validate/"
         print(f"[FIDELIZACION] Validando cliente: {req.numero_identificacion}")
         print(f"[FIDELIZACION] GET {url}")
 
@@ -277,9 +277,9 @@ async def acumular_puntos(req: AcumularPuntosRequest):
             "IdIntegration": 3,
         }
 
-        # Java usa puerto 10462 (proxy local lazo.loyalty), NO 8010
-        # LoyaltiesEndpoints.ACUMULARPUNTOS = "http://127.0.0.1:10462/lazo.loyalty/customer/accumulation/"
-        url = "http://127.0.0.1:10462/lazo.loyalty/customer/accumulation/"
+        # URL configurable desde .env (LOYALTY_SERVICE_URL)
+        from app.config import settings
+        url = f"{settings.LOYALTY_SERVICE_URL.rstrip('/')}/lazo.loyalty/customer/accumulation/"
         print(f"[FIDELIZACION] Acumulando puntos para {req.numero_identificacion} en mov {req.movimiento_id}")
         print(f"[FIDELIZACION] POST {url}")
         print(f"[FIDELIZACION] Body: {json.dumps(body, indent=2, default=str)[:1000]}")

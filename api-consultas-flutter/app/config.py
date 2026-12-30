@@ -38,12 +38,18 @@ class Settings(BaseSettings):
     # Solo para desarrollo local — dejar vacío en producción
     LICENSE_MOCK_CODE: str = ""
 
-    # Token para API Externa de Fidelización (evitar hardcoding)
+    # Token y URL del servicio de Fidelización (lazo.loyalty :10462)
+    LOYALTY_SERVICE_URL: str = "http://127.0.0.1:10462"
     FIDELIZACION_TOKEN: str = "Basic cGFzc3BvcnR4OlQ0MUFYUWtYSjh6"
 
     # ── Gilbarco Core ─────────────────────────────────────────────────────────
     # API local/remota de Gilbarco para saltos de lectura y otros comandos
     GILBARCO_CORE_URL: str = "http://127.0.0.1:8000/api"
+
+    # ── Datáfono Credibanco TEF (Go microservices) ────────────────────────────
+    POS_PAYMENT_URL: str = "http://127.0.0.1:8090"
+    POS_STATUS_PAYMENT_WS_URL: str = "ws://127.0.0.1:8091/api/v1/ws/tef"
+    DATAFONO_CREDIBANCO_TERMINAL_ID: str = "00000001"
 
 
     @property
